@@ -186,6 +186,23 @@ What changed:
 13. Runtime budget for the CFG pre-pass: is ≤ 10 % on bench acceptable?
 14. Should `per-iteration-subject` dispatch be reported per call (the current proposal) or as its own category flag?
 
+## 6f. Owner gate for M2 (2026-11-25): D24, D25 accepted
+
+The round-4 request ("add a CFG supporting loops > conditions > goto") is the
+acceptance of the CFG architecture. D24 (CFG worklist solver as a TU pre-pass,
+S1 → table → S6) and D25 (edge-labelled guards as evidence, back edges marked,
+guard cap) move from Proposed to Accepted. D30 was already accepted in round 4,
+so the M2a gate (D24, D25, D30) and the M2b gate (D29, D30) are both open.
+
+D26–D28 (per-function summaries, cross-TU serialization, no-CFG fallback)
+stay Proposed: they belong to the cross-TU milestones, not to M2a/M2b. M2a
+still implements the intra-TU fallback path required by D28 so that a failed
+`buildCFG` cannot regress the AST L0 result.
+
+Scope of this acceptance: M2a (CFG infrastructure + loops) and M2b (conditions,
+switch/fallthrough, `?:`, `&&`/`||`, equality refinement, fn-type cast labels).
+M2c (goto and combinations) remains planned but out of scope here.
+
 ## 7. Change log
 
 | Date | Change |
@@ -197,3 +214,4 @@ What changed:
 | 2026-11-25 | M1 landed: `indirectCallResolution` facet (paper facts v10), seam S8 only. 8 fixtures (13 subjects) met, plus F43 `run_local`. F14 moved to M2. |
 | 2026-11-25 | Round 3: 07-existing-engine.md (no CFG; SCC/fixpoint model), F44, D22/D23, corrections. |
 | 2026-11-25 | Round 4: 08-cfg-fptr-resolution.md; D24–D30 (D29/D30 accepted); F45–F56, X14 pinned; F14 gains ubkind; M2 re-cut into M2a/b/c. 70 fixtures, 80 subjects, drift 0. |
+| 2026-11-25 | M2 gate: D24/D25 accepted (owner). M2a = CFG infrastructure + loops, M2b = conditions + fn-type cast labels, M2c deferred. |

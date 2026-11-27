@@ -31,8 +31,8 @@ Status values:
 | D21 | Target sets have a deterministic order (lookup key, then source location) | Proposed (round 2) |
 | D22 | Cross-TU L1 slot solving runs in C++ during import rounds (next to the cross-TU two-phase solve), not as the first solver in `build_summary_index.py` | Resolved by D27 |
 | D23 | Early exits: for fptr state, a branch ending in `return`/`break`/`continue` contributes nothing to the join (M2, seam S5); a full CFG stays option (c) | Superseded by D24 |
-| D24 | CFG-based fptr solver (`clang::CFG`, TU pre-pass) supersedes the AST patches S2–S5, D15 prescan and D23; fptr only (D4) | Proposed (round 4; owner asked for the CFG) |
-| D25 | Guards come from CFG edge labels and are evidence, not the classifier; back edges marked; guard cap | Proposed (round 4) |
+| D24 | CFG-based fptr solver (`clang::CFG`, TU pre-pass) supersedes the AST patches S2–S5, D15 prescan and D23; fptr only (D4) | Accepted (owner, round 4, 2026-11-25) |
+| D25 | Guards come from CFG edge labels and are evidence, not the classifier; back edges marked; guard cap | Accepted (owner, round 4, 2026-11-25) |
 | D26 | TU solver: per-function fptr summaries, on-the-fly call graph, capped SCC fixpoint; termination in text and JSON | Proposed (round 4) |
 | D27 | fptr summaries serialized cross-TU; index merges only; C++ import rounds solve; driver gains an fptr fingerprint | Proposed (round 4) |
 | D28 | No-CFG fallback to the AST L0 maps plus `--fptr-cfg-crosscheck` | Proposed (round 4) |
@@ -185,13 +185,13 @@ Status values:
 
 ## Round 4 (2026-11-25), see [08-cfg-fptr-resolution.md](08-cfg-fptr-resolution.md)
 
-### D24 — CFG-based fptr solver (Proposed)
+### D24 — CFG-based fptr solver (Accepted 2026-11-25)
 - **Owner request.** Add a CFG supporting loops > conditions > goto and their combinations, used for fptr resolution, with recursion and cross-TU composition.
 - **Evidence.** Unsound today: F09, F10, F36, F46, F47, F50, F51, X11, X12. Imprecise: F44, F45. Bench C code has 9,204 `goto` statements in 732 files.
 - **Decision.** A `clang::CFG` worklist solver runs as a TU pre-pass (seam S1). The visitor consults its table (S6). There is no semantic edit to existing visitor code. It covers fptr state only (D4).
 - **Supersedes** S2–S5 and S7, D15 and D23.
 
-### D25 — Edge-labelled guards (Proposed)
+### D25 — Edge-labelled guards (Accepted 2026-11-25)
 - Guards come from CFG terminators (`[c]`, `[!(c)]`, `[k == c]`), rendered with `exprToString`. Back edges are marked. Guards over the cap are dropped, with the reason. Guards are evidence for D30, not the category classifier.
 
 ### D26 — TU summaries and an on-the-fly call graph (Proposed)

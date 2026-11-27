@@ -1,6 +1,6 @@
 # 08 — CFG-based function-pointer resolution
 
-Status: **proposed** (round 4, 2026-11-25). Decisions D24–D30 in [03-decisions.md](03-decisions.md). It supersedes the AST-patch plan for M2: seams S2–S5, the D15 prescan and the D23 early-exit rule.
+Status: **accepted for M2a/M2b** (owner, 2026-11-25: D24, D25 and D30 accepted). D26–D28 remain proposed for the cross-TU milestones. Decisions D24–D30 in [03-decisions.md](03-decisions.md). It supersedes the AST-patch plan for M2: seams S2–S5, the D15 prescan and the D23 early-exit rule.
 
 **Owner's request:** add a CFG to support **loops > conditions > goto** and their combinations, use it for fptr resolution, and support recursion and cross-TU summary composition.
 
