@@ -36,6 +36,10 @@ Checked keys (all optional per marker line):
   dispatch    indirectCallResolution.dispatchCorrelation (D30: single-view,
               object-correlated, per-iteration-subject, unrelated);
               "<absent>" until emitted
+  undeffptrcall indirectCallResolution.indirectCallUndef (D31: none, may,
+              must; subject = worst site); "<absent>" until emitted
+  undeffptrkind indirectCallResolution.indirectCallUndefKind (D31: none,
+              undef, null, null,undef); "<absent>" until emitted
 A missing subject is reported as category=<absent>.
 
 Modes:
@@ -67,7 +71,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 KEYS = ("category", "callback", "behavior", "types", "resolution", "sigmismatch",
-        "ubkind", "dispatch")
+        "ubkind", "dispatch", "undeffptrcall", "undeffptrkind")
 MARKER = re.compile(r"^\s*(?://|\*)\s*@(fptr-fact|subject|baseline|expected)\b\s*(.*?)\s*$")
 
 
@@ -142,8 +146,11 @@ def subject_values(s: dict) -> dict:
         sigmismatch = "true" if icr.get("signatureMismatch") else "false"
         ubkind = icr.get("ubKind", "<absent>")
         dispatch = icr.get("dispatchCorrelation", "<absent>")
+        undefcall = icr.get("indirectCallUndef", "<absent>")
+        undefkind = icr.get("indirectCallUndefKind", "<absent>")
     else:
         resolution = sigmismatch = ubkind = dispatch = "<absent>"
+        undefcall = undefkind = "<absent>"
     return {
         "category": s.get("primaryCategory", "<absent>"),
         "callback": s.get("callbackMediation", {}).get("state", "<absent>"),
@@ -153,6 +160,8 @@ def subject_values(s: dict) -> dict:
         "sigmismatch": sigmismatch,
         "ubkind": ubkind,
         "dispatch": dispatch,
+        "undeffptrcall": undefcall,
+        "undeffptrkind": undefkind,
     }
 
 
@@ -307,7 +316,8 @@ def pin_baselines(fixtures: list) -> None:
                 if m and m.group(1) == "subject":
                     got = fx.observed[m.group(2)]
                     keys = ["category", "callback", "behavior", "types"] + [
-                        k for k in ("resolution", "sigmismatch", "ubkind", "dispatch") if got[k] != "<absent>"]
+                        k for k in ("resolution", "sigmismatch", "ubkind", "dispatch",
+                                  "undeffptrcall", "undeffptrkind") if got[k] != "<absent>"]
                     prefix = " * " if ln.lstrip().startswith("*") else "// "
                     out.append(f"{prefix}@baseline  " + " ".join(f"{k}={got[k]}" for k in keys) + "\n")
             f.write_text("".join(out))

@@ -203,6 +203,123 @@ Scope of this acceptance: M2a (CFG infrastructure + loops) and M2b (conditions,
 switch/fallthrough, `?:`, `&&`/`||`, equality refinement, fn-type cast labels).
 M2c (goto and combinations) remains planned but out of scope here.
 
+## 6g. M2a landed: CFG solver pre-pass with loops (2026-11-25)
+
+**What changed.** `FptrCFGSolver`/`FptrCFGTable` now run as an fptr-only TU
+pre-pass at S1; the three S6 lookups consult the table before the unchanged AST
+fallback. The solver stores `Expr* + polarity`, joins target alternatives in RPO,
+marks back edges, and renders guard text only in the visitor (`exprToString`).
+Claimed baselines re-pinned: F10, X12, F36, F44, F45 and F46 `run_while`;
+F46 `run_do::x` stayed byte-identical. `--check baseline` is drift 0 and all
+six claims meet `@expected`.
+
+**Scope and deviations.** Plain `if`/`else`, early-return reachability and
+loop edges are implemented; `&&`/`||`, `?:`, `switch`, fallthrough, equality
+refinement and `goto` remain M2b/M2c. Unsupported control flow is marked
+approximated and falls back to AST L0. One owner-approved deviation was needed:
+for same-TU function-pointer transfers, the copied leaf
+`operationLocalGuardKnown=true` is cleared so the CFG target-selection guard is
+preserved as the effective paper guard (F36). Category logic was not changed.
+The termination reason is emitted only under `--analysis-progress
+--analysis-progress-verbose`; the `fixpoint` facet and schema v11 stay deferred
+to M2b, so unclaimed text/JSON output is unchanged.
+
+**Verification.** Build green; `ctest -L fptr` green; 142/142 examples and all
+multi-TU projects produced; evidence table refreshed. `ctest -LE known-failing`
+has five pre-existing `regress-projects` golden mismatches (p01/p02/p03/p91/p126)
+caused by LLVM 20 golden `-resource-dir` and ordering noise; the identical five
+fail on the unmodified base commit. No new schema/validator key was added.
+
+## 6h. M2b stopped: conditions, equality refinement and fn-type cast labels (2026-11-26)
+
+**What changed.** The CFG solver now labels switch case/default/fallthrough and
+ternary arm edges, splits merged `?:` targets by condition polarity, and refines
+`cb == f` only on the true edge. The S8 facet adds additive `ubKind`,
+`dispatchCorrelation` and `fixpoint` keys; paper facts move v10 → v11 (schema
+and validator updated, `additionalProperties: true` retained). F14/F56 get
+`param-type-incompatible` / `signature-incompatible` labels from the header
+helper `fnTypeCastUbKinds`, and `fixpoint` is JSON-only evidence from the CFG
+termination reason, not a checker key. Claimed baselines re-pinned: F08, F09,
+X11, F29, F47, F56; F14 stayed byte-identical and was not re-pinned.
+
+**Deviations.** To honor the visitor/main cap, fn-type cast classification uses
+optional builder arguments in `FptrResolution.h` rather than new visitor state.
+Logical `&&`/`||`, `goto`, indirect goto and combined control flow remain
+unsupported (M2c), so F48/F49/F51 are untouched. No ADR was added.
+
+**Blocker.** X11 cannot preserve its pinned guarded category using only the
+three S6 anchors and S8 emission: the cross-TU imported pointer-use records
+carry a known-unconditional leaf guard that masks the CFG route guard, and the
+only fixes require editing the import transfer or effective-guard selection.
+Owner decision (2026-11-26): keep strict seams. No out-of-seam edit was
+retained; M2b is stopped and remains uncommitted.
+
+**Verification after seam cleanup.** `ninja -C build cast-history-tool` green;
+six of seven claimed subjects meet `@expected`; X11 reports
+`UnguardedMultiTargetActiveReinterpretation` against the pinned guarded
+baseline. Visitor/main diff is 5 changed lines (3 added, 2 removed), limited to
+the S8 emission and schemaVersion bump.
+
+> Follow-up: selected review fixes were applied afterwards; see 6i. X11 is
+> still blocked and has not been re-pinned.
+
+## 6i. M2b review fixes: completeness, guards, labels and correlation (2026-11-26)
+
+**Owner decisions.** Item 8 (X11) is left unchanged under the strict-seam
+decision: no re-pin and no out-of-seam guard promotion. Item 9 (`&&` / `||`
+short-circuit labels) is deferred to M2c/M2b follow-up; functions containing
+logical operators keep the AST L0 path and no D30 claim depends on them.
+
+**What changed.**
+- **Item 1.** The target capacity is separate from the guard-alternative cap,
+  defaults to `FptrCFGSolver::DefaultMaxTargets = 64`, and is configurable with
+  `--fptr-cfg-max-targets`. A target overflow marks the function
+  `Approximated` and the table `capped`, so S6 falls back to AST L0 rather than
+  recording a partial authoritative set.
+- **Item 2.** `FptrPathState.incomplete` records unsupported RHS/callee forms
+  (`*pp`, fields, subscripts, call returns, unsupported casts). A call reached
+  from an incomplete path is not recorded as an authoritative partial entry;
+  the function is capped/approximated and S6 falls back. `&f` is now resolved
+  directly, so the supported form keeps both targets.
+- **Item 3.** If a target has any unguarded alternative (an empty conjunction),
+  `functionPointerSelectionGuardForTarget()` returns no guard. Only the CFG
+  entry block is seeded with an empty conjunction, preventing spurious
+  unguarded alternatives at joins. The design note is in
+  [08-cfg-fptr-resolution.md §3.3](08-cfg-fptr-resolution.md#33-edge-labels-and-guards),
+  and `tests/fptr_m2_review_fixes_smoke.py` asserts the mixed-guard case prints
+  `[always]`.
+- **Item 4.** Default-only switches are unguarded; GNU case ranges use
+  `(cond >= lo && cond <= rhs)` and cache by `(lhs, rhs)`; fallthrough from a
+  `default:` block preserves the default guard (F47).
+- **Item 5.** The S8 facet computes `dispatchCorrelation` (D30) from evidence:
+  `single-view`, `object-correlated` or `unrelated`. `per-iteration-subject`
+  is not emitted because M2 has no fresh-subject loop identity. The aggregate
+  is conservative: any unrelated site makes the subject unrelated.
+- **Item 6.** D29 fn-type labels are keyed by call-site span. The resolver
+  follows uniquely resolvable assignments, `&f` and `(*cb)` callees, compares
+  the call-time callee type with the target type, and checks arity, parameters
+  and variadic differences. Compatible sites reaching the same target stay
+  unflagged.
+- **Item 7.** `fixpoint` is per subject: `FptrCFGTable` tracks capped functions
+  by `FunctionDecl`, S8 uses the enclosing function, and the TU-wide reason
+  remains only for the opt-in S1 `--analysis-progress` diagnostic.
+
+**Verification.** `ninja -C build cast-history-tool` succeeds on LLVM 23.1.4.
+`tests/fptr_m2_review_fixes_smoke.py` covers items 1–7 with temporary probes
+(no fixture pins): 9 targets at the default cap; `fixpoint=capped` plus AST L0
+fallback at cap 8; supported `&f` and capped fallback for unresolved RHS forms;
+`[always]` for the mixed-guard target; default-only/range/default-fallthrough
+guard text; `single-view` and `object-correlated`; per-site D29 labels with a
+compatible same-target site left unflagged; and per-function `fixpoint`. Each
+probe sidecar is also run through `validate_paper_facts.py`.
+The full gate (`ctest --test-dir build -LE known-failing`) passes 35/37 tests.
+The remaining failures are `regress-projects` with the five pre-existing
+LLVM-20-vs-23 command-line diffs and `fptr-baseline` with the known X11 drift.
+`--check expected --only F08 F09 X11 F14 F29 F47 F56` meets the six claimed
+baselines and leaves X11 blocked. `--check baseline` and the markdown check
+report drift=1 (X11 only). All 142 examples and 146 multi-TU projects pass.
+No `@expected` line, F14 baseline or fixture pin was changed.
+
 ## 7. Change log
 
 | Date | Change |
@@ -215,3 +332,8 @@ M2c (goto and combinations) remains planned but out of scope here.
 | 2026-11-25 | Round 3: 07-existing-engine.md (no CFG; SCC/fixpoint model), F44, D22/D23, corrections. |
 | 2026-11-25 | Round 4: 08-cfg-fptr-resolution.md; D24–D30 (D29/D30 accepted); F45–F56, X14 pinned; F14 gains ubkind; M2 re-cut into M2a/b/c. 70 fixtures, 80 subjects, drift 0. |
 | 2026-11-25 | M2 gate: D24/D25 accepted (owner). M2a = CFG infrastructure + loops, M2b = conditions + fn-type cast labels, M2c deferred. |
+| 2026-11-25 | M2a landed: CFG solver pre-pass, six claimed baselines pinned, F46 control unchanged, opt-in fixpoint diagnostic; five pre-existing LLVM-version regress-project mismatches recorded. |
+| 2026-11-26 | M2b stopped: condition/fallthrough/ternary labels, equality refinement, fn-type cast labels and schema v11 were implemented, but X11 needs an out-of-seam guard-promotion edit. Owner chose strict seams; worktree left uncommitted. |
+| 2026-11-26 | M2b review fixes: configurable target cap and incomplete-entry fallback, unguarded-wins guard lookup, complete switch edge labels, per-site D29 labels, evidence-derived D30 correlation and per-function `fixpoint`. X11 unchanged; logical short-circuit labels deferred. |
+| 2026-11-27 | M2 review r2 (`m2.review/review-r2.notes.md`): 9 findings. D31 (direction accepted by the owner) separates `undef`/`null` from `⊤(reason)` and seeds `Param`/`Slot` at entry. F57 to F66 were added and pinned. F57, F58, F61, F62 (unsound exact), F64 (fallback), F65 and F66 (ubKind) reproduce findings; F59 and F60 are controls. Gate: 80 fixtures, 90 subjects, drift 1 (X11, pre-existing). |
+| 2026-11-27 | D31 accepted (owner): (a) `if (cb)` refines `null` only; (b) joins simplify and use the control-dependence relevance rule plus case-set guards; (c) the cap is configurable with a bench-measured default, and widens to `[*]` / `⊤(overflow)`. Facet `indirectCallUndef ∈ {none, may, must}` plus `indirectCallUndefKind`; checker keys `undeffptrcall` / `undeffptrkind`. F67 and F68 added; F58, F59 and F60 expectations extended. |

@@ -63,16 +63,67 @@ flowchart TB
 ### 3.1 Lattice
 
 ```text
-Value     := ⊥ | {Alt, ...} with |set| ≤ K (16) | ⊤(reason)
-Alt       := (target, guard, viaBackEdge)
-target    := FunctionDecl | Param($k) | Ret(callsite) | Slot(key)
+Value     := ⊥ | {Alt, ...} with |functions| ≤ K (64)
+Alt       := (element, guard, viaBackEdge)
+element   := FunctionDecl | Param($k) | Ret(callsite) | Slot(key)
+           | undef | null | ⊤(reason)
+reason    := cap | overflow | escaped | call-clobbered | unsupported-rhs
 Location  := local | parameter | local field path (per-object overlay) |
              global (written locally) | *out (out-parameter cell)
 State     := Location → Value
 ```
 
-- **Join** is the union of alternatives. Guards of the same target are OR-ed. `viaBackEdge` is OR-ed.
-- **Caps.** Past K targets the value becomes `⊤(cap)`. A guard larger than the cap is dropped, with the reason recorded (it then carries no correlation evidence).
+Written in cast-history guard notation: `cb = {[g] f1, [!(g)] f2}`.
+
+- **Three different "no function" elements (D31, review r2).**
+  - `⊥` is the value of a block that has not been reached. It is the join
+    identity and is never an element.
+  - `undef` is "this path reaches here with no definition". It comes only
+    from an automatic local with no initializer (also uninitialised fields of
+    a tracked local object). It is a fact about the program and a UB
+    candidate, not lost information.
+  - `null` is the zero value: `= 0`/`NULL`, static storage zero-init (C17
+    6.7.9p10), and fields omitted from a braced initializer. It is defined
+    and is commonly tested (`if (cb)`).
+  - `⊤(reason)` is lost information only: caps, escapes, call clobbers and
+    unsupported forms. `⊤` counts are therefore a direct measure of where the
+    solver needs work. They are not diluted by uninitialised or null
+    pointers, or by parameters and globals, which stay symbolic (`Param`,
+    `Slot`).
+- **Entry seeding.** Each function-pointer carrier the function reads gets an
+  entry value: a parameter `{[] Param($k)}`, a global or static
+  `{[] Slot(key)}`, a local declared without an initializer `{[] undef}` at
+  its `DeclStmt`. A missing key is then a solver bug, never "empty".
+- **Join** is the union of alternatives, **per element** (the join keeps path
+  information; it never merges different elements into one unguarded set).
+  Guards of the same element are OR-ed, then simplified:
+  `[X ∧ g] ∨ [X ∧ !(g)] → [X]` (complement merge), and `[]` absorbs every
+  other alternative. Conjunctions are kept in a canonical order (condition,
+  polarity). `viaBackEdge` is OR-ed.
+- **Use at an indirect call.** The elements split into three groups:
+  - functions form the **target set**;
+  - `undef` and `null` are **UB paths**: they are reported with their guards
+    and are never targets;
+  - `Param`, `Slot` and `Ret` are resolved by their layer, and `⊤` makes the
+    site `unresolved` with the reason.
+
+  The resolution state is computed from the target set after symbolic
+  resolution. UB paths do not weaken it: `{[c] f, [!(c)] undef}` is
+  `exact {f}` plus one UB path. This is the usual "no UB" reading, and it is
+  stated in the facet so that consumers can tell when it applied.
+- **Undefined fptr calls (D31).** Every call path that reaches `undef` or
+  `null` is reported as dangerous. Per site, `must` means the element's guard
+  is `[]`, and `may` means it is guarded. The facet reports
+  `indirectCallUndef ∈ {none, may, must}` (the worst over the subject's sites)
+  and `indirectCallUndefKind ∈ {none, undef, null, "null,undef"}`. Checker
+  keys are `undeffptrcall` and `undeffptrkind`.
+- **Caps.** Past K targets the value becomes `⊤(cap)`. K defaults to 64 and is
+  configurable with `--fptr-cfg-max-targets`; the target cap is separate from
+  the guard-alternative cap. On target overflow the function is marked
+  `Approximated` and the table `capped`, so S6 falls back to the AST L0 result
+  instead of recording a partial authoritative set. A guard larger than the
+  guard cap is dropped, with the reason recorded (it then carries no
+  correlation evidence).
 - **Symbolic targets.** `Param($k)` is specialised at call sites by the existing `$k.$i` mechanism. `Slot(key)` is resolved by the TU slot solution (§5). `Ret(callsite)` is resolved from the callee summary (§4).
 - **D18 tri-state by construction.** "Killed by an unknown store" is `⊤(unknown)`. "No information" is a symbolic `Slot` or `Param`.
 
@@ -80,7 +131,9 @@ State     := Location → Value
 
 | Element | Effect |
 |---|---|
-| `T v = e;`, `v = e` | strong update `v := eval(e)` |
+| `T v;` (automatic, fn-ptr type, no initializer) | `v := {[pathGuards] undef}` (D31) |
+| `T v = e;`, `v = e` | strong update `v := eval(e)`; only when `v` has fn-ptr type (review r2 item 4); `eval(0)` is `null` |
+| any call (direct or indirect) | every global carrier and address-taken local not covered by the callee's summary becomes `⊤(call-clobbered)` (review r2 item 2) |
 | `o.f = e`, `p->f = e` (p local, points to a known local object) | strong update of the field path; otherwise a weak update of the record slot (§5) |
 | `*out = e` | update the out cell; becomes the function's out-param effect |
 | global `g = e` | local strong update plus a slot contribution `Slot(g) ⊇ eval(e)` |
@@ -97,16 +150,38 @@ The CFG terminators give guards. They are rendered with the visitor's `exprToStr
 
 ```mermaid
 flowchart LR
-  B0["cb = use_int"] --> T{"if (a && b)"}
-  T -- "[a]" --> T2{"b"}
+  B0["cb = use_int"] --> T{"if (a)"}
+  T -- "[a]" --> T2{"if (b)"}
   T -- "[!(a)]" --> J
-  T2 -- "[(a) && (b)]" --> B1["cb = use_dbl"] --> J
+  T2 -- "[b]" --> B1["cb = use_dbl"] --> J
   T2 -- "[!(b)]" --> J["cb(x): {use_int [!(a) || !(b)], use_dbl [(a) && (b)]}"]
 ```
 
-- `if`, `?:`, `&&` and `||` produce true/false edges labelled `[c]` and `[!(c)]`.
-- `switch` produces case edges labelled `[k == c]`, and the default edge gets the negated disjunction. Fallthrough is a plain edge, so the fallthrough target joins with the case guard of its origin (F47).
+- `if` and `?:` produce true/false edges labelled `[c]` and `[!(c)]`.
+  `&&`/`||` short-circuit labels are deferred to M2c (review item 9); until then
+  a function containing them uses the AST L0 path rather than claiming an
+  incomplete CFG result.
+- `switch` produces case edges labelled `[k == c]` (GNU ranges use
+  `[(k >= lo && k <= hi)]`), and the default edge gets the negated disjunction.
+  A default-only switch has no guard. Fallthrough inherits its origin guard,
+  including a `default:` origin (review item 4, F47).
 - `goto` and `break`/`continue` produce unlabelled edges.
+- **Mixed guarded/unguarded alternatives (review item 3).** If a target has
+  any unguarded path (an empty conjunction), the guard lookup reports no guard
+  for that target; the unguarded alternative wins and the target prints
+  `[always]`. Only the CFG entry block is seeded with an empty conjunction, so
+  joins do not inject a spurious unguarded alternative. The smoke test
+  `tests/fptr_m2_review_fixes_smoke.py` covers this case.
+
+- **Relevance (D31.b).** An edge's evidence is added to a pointer's values
+  only when an assignment to that pointer, or a refinement test on it, is
+  control dependent on the edge's branch (`clang::CFGPostDomTree`). Branches
+  that do not involve the pointer leave its guards unchanged, so
+  `switch (k) { /* no assignment */ } if (ready) h = f;` gives
+  `{[ready] f, [!(ready)] undef}` (F67).
+- **Case-set guards.** Case labels that lead to the same element are grouped
+  as `[k ∈ {1, 2, 3}]`, giving one alternative per arm rather than one per
+  label.
 
 Guards are **evidence, not the classifier** (§6). They show *how* a target was selected, and `dispatchCorrelation` uses them.
 
@@ -122,7 +197,7 @@ Guards are **evidence, not the classifier** (§6). They show *how* a target was 
 
 ### 3.5 Conditions (priority 2) and goto (priority 3)
 
-- **Conditions.** `if`/`switch` (including fallthrough), `?:`, `&&` and `||`. Equality refinement `cb == f` on the true edge narrows `cb` to `{f}` (F29, moved from M5).
+- **Conditions.** `if`/`switch` (including fallthrough) and `?:` are implemented in M2b. `&&`/`||` short-circuit labels are deferred with item 9; those functions keep the AST L0 path. Equality refinement `cb == f` on the true edge narrows `cb` to `{f}` (F29, moved from M5). The false edge keeps every incoming element, including `Param`/`Slot`/`⊤`, under `[!(cb == f)]`, so the join does not lose the residual (F57). The null test `if (cb)` / `cb != NULL` removes `null` on the true edge and keeps only `null` on the false edge (F60). It does not refine `undef`: testing an indeterminate value does not define it.
 - **goto.** Forward gotos (the cleanup idiom, F49), backward gotos (retry, F50) and irreducible regions are all just edges. Computed `goto *p` uses clang's indirect-goto block, which has an edge to every address-taken label (sound).
 
 ### 3.6 Termination
@@ -130,7 +205,19 @@ Guards are **evidence, not the classifier** (§6). They show *how* a target was 
 - The worklist runs in reverse post-order. Its cap is `MaxNamedCallSummaryIters (16) × #blocks` transfer executions, the engine's convention ([07 §3](07-existing-engine.md#3-inter-procedural-sccs-and-fixpoints)).
 - The lattice has finite height (K, the guard cap, ⊤), so the cap is a safety net, not the argument.
 - On the cap, values at the affected calls become `⊤(cap)`, so the result is `unresolved`, plus an `Approximated` feature.
-- The termination reason (`quiescent | capped`) is reported in text **and** JSON (lesson G6). The facet gains `fixpoint`.
+- The termination reason (`quiescent | capped`) is reported in text **and** JSON (lesson G6). The facet gains `fixpoint`. A capped function or target overflow marks that function `Approximated`, so S6 falls back to AST L0 rather than recording a partial authoritative set.
+- `fixpoint` is per subject (review item 7): the cap is stored by `FunctionDecl` and the S8 facet uses its enclosing function. The TU-wide reason remains only for the opt-in S1 `--analysis-progress` diagnostic.
+- An RHS/callee form the solver cannot fully resolve (for example `*pp`, a field, a subscript, or a call-returned function pointer) marks the path incomplete (review item 2). A call reached from that path does not produce an authoritative partial entry; S6 falls back. `&f` is resolved directly.
+  - **Superseded by review r2 item 4 / D31.** The per-path sticky flag
+    becomes a per-carrier `⊤(unsupported-rhs)` element. It affects only calls
+    through that carrier, and a later strong update clears it. `capped`
+    is kept for real cap and budget exhaustion, so `fixpoint` names the true
+    reason.
+  - **Caps (D31.c).** The guard-alternative cap is configurable
+    (`--fptr-cfg-max-guard-alternatives`), and its default is measured on
+    bench after the relevance rule is in. On overflow the guard widens to
+    `[*]` (some path, guard unknown; may, not `[]`). Target overflow adds
+    `⊤(overflow)` to that carrier only. Neither drops alternatives silently.
 
 ## 4. Recursion
 
@@ -175,6 +262,7 @@ A multi-target set is interesting for cast history only if the targets *view the
 - **Write consistency.** If two targets *write* the subject with different types (`incompatibleActiveWrites`), the dispatch is `unrelated` unless it is object-correlated.
 - **Guards.** Guard text from §3.3 is kept as evidence. A `switch (o->tag)` guard is what proves object correlation.
 - **Pushback, recorded.** Guards alone are a proxy, and "unguarded" alone is not an interesting label for fptrs. But guards are not useless: for tag-switch dispatch they *are* the correlation evidence.
+- **M2b status.** `single-view`, `object-correlated` and `unrelated` are computed from the call-site evidence (review item 5). `per-iteration-subject` remains a documented future class: the M2 CFG records a back edge but not a fresh-subject identity, so M2b does not emit it. The facet aggregate is conservative: any unrelated site makes the subject `unrelated`.
 
 ## 7. Function-type casts (D29)
 
@@ -187,6 +275,8 @@ The fptr value gets a cast history like data pointers do. The call-time callee t
 | `fnptr-incompatible` | arity differs (F56), pointer vs scalar, struct by value, used return type differs | `signatureMismatch=true`, `ubKind=signature-incompatible` |
 
 Pointer-parameter variance usually works on common ABIs, but it is UB. It is flagged with its reason so that later UB or multi-platform analyses can select it. Transport-only casts carry no flag.
+
+M2b labels are keyed by **call-site span**, not by target name (review item 6). The resolver follows uniquely resolvable local assignments, `&f`, and `(*cb)` callees, and compares the call-time callee type with the target type; arity and variadic differences are both `signature-incompatible`. A compatible site that reaches the same function therefore stays unflagged.
 
 ## 8. Cross-TU composition
 

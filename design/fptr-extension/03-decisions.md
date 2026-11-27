@@ -218,3 +218,29 @@ Status values:
   - `per-iteration-subject` is decided per call;
   - `unrelated` gives UnguardedMultiTarget.
 - **Author's pushback, recorded.** Guards stay as the evidence for object correlation, for example `switch (o->tag)`.
+
+## Round 5 (2026-11-27), M2 review r2, see [m2.review/review-r2.notes.md](../../m2.review/review-r2.notes.md)
+
+### D31: Separate `undef` and `null` from `⊤` (Accepted by owner, 2026-11-27)
+- **Owner.** *"There should be a separate value for uninitialized fptrs (undef) to simplify values, joins and analysis. A T value is more useful to examine caps or actual unknown reasons than uninitialized pointers."*
+- **Evidence.** F57, F58, F61 and F62 are reported as exact `{use_int}` today because a path with no recorded value is read as empty at the join (review r2 item 1). F59 and F60 are controls that must stay exact.
+- **Decision.**
+  - The value domain gains the elements `undef` (automatic local, no initializer) and `null` (zero value, static zero-init, omitted initializer fields).
+  - `⊤(reason)` is kept for lost information only (`cap`, `overflow`, `escaped`, `call-clobbered`, `unsupported-rhs`).
+  - Parameters and globals enter as `Param($k)` and `Slot(key)`, never as `⊤`.
+  - `undef` and `null` are guarded path elements, **not** the join identity (`⊥`).
+  - At a call they are UB paths, not targets, and they do not weaken the resolution state ([08 §3.1](08-cfg-fptr-resolution.md#31-lattice)).
+- **Author's additions.** `null` is kept separate from `undef`, because `if (cb) cb(x)` is defined and common.
+  - **(a) Accepted (owner, 2026-11-27).** `if (cb)` / `cb != NULL` removes `null` on the true edge. It does not remove `undef`.
+  - **(b) Accepted (owner, 2026-11-27).** Joins simplify by complement merge (`[X ∧ g] ∨ [X ∧ !(g)] → [X]`), and `[]` absorbs every other alternative.
+    - **Extension (relevance).** A branch adds guard evidence to a pointer's values only if an assignment to that pointer, or a refinement test on it (`cb == f`, `if (cb)`), is control dependent on the branch. Control dependence is computed from `clang::CFGPostDomTree`. Branches that do not involve the pointer never grow its guards, so a switch whose arms assign nothing does not reach the cap (F67).
+    - **Case-set guards.** Case labels of one switch that lead to the same element are grouped as `[k ∈ {…}]`.
+  - **(c) Accepted, narrowed (owner, 2026-11-27).** The guard-alternative cap is configurable (`--fptr-cfg-max-guard-alternatives`). Its default is set above the bench-tcc/bench-3c 99th percentile, measured after the relevance rule is in. Only growth that genuinely depends on assignments can overflow it. Overflow then widens the guard to `[*]` (some path, guard unknown; counts as may, not `[]`), and target overflow adds `⊤(overflow)` to that carrier only. Nothing is truncated silently.
+- **Owner, 2026-11-27.** The names `undef` and `null` are kept (a merged `nil` was considered and rejected as less clear). *"Any paths that involve nil fptr invocations are dangerous and should be reported."* Every call path that reaches an `undef` or `null` element is reported as dangerous, with its guard.
+- **Facet (owner, 2026-11-27).** Fields on `indirectCallResolution`:
+  - `indirectCallUndef ∈ {none, may, must}`. At a site, `must` means every path that reaches the call carries `undef` or `null` under `[]`, and `may` means a guarded path does. The subject value is the worst over its sites (none < may < must).
+  - `indirectCallUndefKind ∈ {none, undef, null, "null,undef"}`: the union over sites; it is `none` exactly when the state is `none`.
+  - The per-site detail is kept as `{kind, guard, mode, origin, viaBackEdge}`. `origin` separates a local `undef` from `static-zero-init`.
+  - `ubKind` stays signature-only; a site can have both.
+  - Checker keys are `undeffptrcall` and `undeffptrkind`. Fixtures: F58, F59, F60, F67, F68.
+- **Supersedes** the per-path `incomplete` flag (review item 2 fix, M2b) with per-carrier `⊤(unsupported-rhs)`.
