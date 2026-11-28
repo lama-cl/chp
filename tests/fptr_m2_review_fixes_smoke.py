@@ -1,0 +1,305 @@
+#!/usr/bin/env python3
+"""Smoke-test the M2a/M2b review fixes.
+
+Probes are written to a temporary directory so no @baseline/@expected pin is
+claimed or changed.  Set CAST_HISTORY_TOOL to override the tool path.
+"""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+root = Path(__file__).resolve().parents[1]
+tool = Path(os.environ.get("CAST_HISTORY_TOOL", root / "build" / "cast-history-tool"))
+failures: list[str] = []
+
+
+def check(cond: bool, message: str) -> None:
+    if not cond:
+        failures.append(message)
+
+
+def run(source: Path, out: Path, *extra: str) -> subprocess.CompletedProcess[str]:
+    env = dict(os.environ)
+    env.pop("C_INCLUDE_PATH", None)
+    env.pop("CPLUS_INCLUDE_PATH", None)
+    return subprocess.run(
+        [str(tool), str(source), f"--paper-facts-json={out}", *extra,
+         "--", "-std=gnu17"],
+        capture_output=True, text=True, env=env)
+
+
+def facet(subjects: list[dict], entity: str) -> dict:
+    for s in subjects:
+        if s.get("entity") == entity and s.get("indirectCallResolution", {}).get("sites"):
+            return s["indirectCallResolution"]
+    return {}
+
+
+def sites(doc: dict, entity: str) -> list[dict]:
+    return facet(doc.get("subjects", []), entity).get("sites", [])
+
+
+CAP = r"""
+typedef int (*handler_t)(void *);
+static int h0(void *p) { int *q = p; return *q; }
+static int h1(void *p) { int *q = p; return *q; }
+static int h2(void *p) { int *q = p; return *q; }
+static int h3(void *p) { int *q = p; return *q; }
+static int h4(void *p) { int *q = p; return *q; }
+static int h5(void *p) { int *q = p; return *q; }
+static int h6(void *p) { int *q = p; return *q; }
+static int h7(void *p) { int *q = p; return *q; }
+static int h8(void *p) { int *q = p; return *q; }
+int run(int k, void *ctx) {
+  handler_t cb = h0;
+  switch (k) {
+  case 0: cb = h0; break;
+  case 1: cb = h1; break;
+  case 2: cb = h2; break;
+  case 3: cb = h3; break;
+  case 4: cb = h4; break;
+  case 5: cb = h5; break;
+  case 6: cb = h6; break;
+  case 7: cb = h7; break;
+  default: cb = h8; break;
+  }
+  return cb(ctx);
+}
+"""
+
+PARTIAL = r"""
+typedef int (*handler_t)(void *);
+static int use_int(void *p) { int *q = p; return *q; }
+static int use_dbl(void *p) { double *q = p; return (int)*q; }
+static handler_t pick(void);
+
+int addr_of(int c, void *ctx) {
+  handler_t cb = c ? &use_int : use_dbl;
+  return cb(ctx);
+}
+int deref_ptr(int c, void *ctx) {
+  handler_t cb = use_int;
+  handler_t *pp = &cb;
+  if (c) cb = *pp; else cb = use_dbl;
+  return cb(ctx);
+}
+int call_returned(int c, void *ctx) {
+  handler_t cb = c ? pick() : use_dbl;
+  return cb(ctx);
+}
+"""
+
+MIXED = r"""
+typedef int (*handler_t)(void *);
+static int use_int(void *p) { int *q = p; return *q; }
+static int use_dbl(void *p) { double *q = p; return (int)*q; }
+static int consume(int x) { return x; }
+int run(int n, void *ctx) {
+  handler_t cb = use_int;
+  for (int i = 0; i < n; ++i) {
+    consume(cb(ctx));
+    if (i) cb = use_dbl;
+  }
+  return 0;
+}
+"""
+
+SWITCH = r"""
+typedef int (*handler_t)(void *);
+static int use_int(void *p) { int *q = p; return *q; }
+static int use_dbl(void *p) { double *q = p; return (int)*q; }
+int only_default(int k, void *ctx) {
+  handler_t cb = use_dbl;
+  switch (k) { default: cb = use_int; }
+  return cb(ctx);
+}
+int case_range(int k, void *ctx) {
+  handler_t cb = use_dbl;
+  switch (k) {
+  case 2 ... 4: cb = use_int; break;
+  default: cb = use_dbl; break;
+  }
+  return cb(ctx);
+}
+int default_fallthrough(int k, void *ctx) {
+  handler_t cb = use_dbl;
+  switch (k) {
+  default: cb = use_int;
+  case 0: return cb(ctx);
+  }
+  return 0;
+}
+"""
+
+SINGLE_VIEW = r"""
+typedef int (*handler_t)(void *);
+static int use_a(void *p) { int *q = p; return *q; }
+static int use_b(void *p) { int *q = p; return *q + 1; }
+int run(int a, void *ctx) {
+  handler_t cb = a ? use_a : use_b;
+  return cb(ctx);
+}
+"""
+
+OBJECT_CORRELATED = r"""
+typedef int (*handler_t)(void *);
+static int use_int(void *p) { int *q = p; return *q; }
+static int use_dbl(void *p) { double *q = p; return (int)*q; }
+int run(void *ctx) {
+  handler_t cb = *(int *)ctx ? use_int : use_dbl;
+  return cb(ctx);
+}
+"""
+
+FN_CAST = r"""
+typedef int (*h)(void *);
+typedef int (*h2)(long *);
+static int use_long(long *p) { return (int)*p; }
+int run(void *ctx, long *lp) {
+  h cb; cb = (h)use_long;      /* assignment + incompatible site */
+  h2 cd = (h2)use_long;        /* compatible site, same target */
+  return cb(ctx) + cd(lp);
+}
+int via_addr(void *ctx) { h cb = (h)&use_long; return cb(ctx); }
+int via_deref(void *ctx) { h cb = (h)use_long; return (*cb)(ctx); }
+"""
+
+PER_FUNCTION = r"""
+typedef int (*handler_t)(void *);
+static int h0(void *p) { int *q = p; return *q; }
+static int h1(void *p) { int *q = p; return *q; }
+static int h2(void *p) { int *q = p; return *q; }
+static int h3(void *p) { int *q = p; return *q; }
+static int h4(void *p) { int *q = p; return *q; }
+static int h5(void *p) { int *q = p; return *q; }
+static int h6(void *p) { int *q = p; return *q; }
+static int h7(void *p) { int *q = p; return *q; }
+static int h8(void *p) { int *q = p; return *q; }
+int capped(int k, void *ctx) {
+  handler_t cb = h0;
+  switch (k) {
+  case 0: cb = h0; break;
+  case 1: cb = h1; break;
+  case 2: cb = h2; break;
+  case 3: cb = h3; break;
+  case 4: cb = h4; break;
+  case 5: cb = h5; break;
+  case 6: cb = h6; break;
+  case 7: cb = h7; break;
+  default: cb = h8; break;
+  }
+  return cb(ctx);
+}
+static int normal_target(void *p) { int *q = p; return *q; }
+int normal(void *ctx) {
+  handler_t cb = normal_target;
+  return cb(ctx);
+}
+"""
+
+with tempfile.TemporaryDirectory(prefix="fptr-m2-review-") as tmp:
+    td = Path(tmp)
+
+    def probe(name: str, source: str, *extra: str) -> tuple[dict, str]:
+        src = td / f"{name}.c"
+        src.write_text(source, encoding="utf-8")
+        out = td / f"{name}.cast-paper-facts.json"
+        r = run(src, out, *extra)
+        check(r.returncode == 0, f"{name}: tool failed: {r.stderr}")
+        doc = json.loads(out.read_text(encoding="utf-8")) if out.exists() else {}
+        check(doc.get("schemaVersion") == 11, f"{name}: schemaVersion != 11")
+        validator = root / "scripts" / "validate_paper_facts.py"
+        if out.exists() and validator.exists():
+            venv = dict(os.environ)
+            venv.pop("C_INCLUDE_PATH", None)
+            venv.pop("CPLUS_INCLUDE_PATH", None)
+            v = subprocess.run([sys.executable, str(validator), str(out)],
+                               capture_output=True, text=True, env=venv)
+            check(v.returncode == 0,
+                  f"{name}: validate_paper_facts failed: {v.stdout}{v.stderr}")
+        return doc, r.stdout
+
+    # Item 1: no silent target loss; overflow reports capped and falls back.
+    doc, _ = probe("cap-64", CAP)
+    f = facet(doc.get("subjects", []), "run::ctx")
+    check(f.get("fixpoint") == "quiescent", f"cap-64: fixpoint={f.get('fixpoint')}")
+    check(len(f.get("sites", [{}])[0].get("targets", [])) == 9, "cap-64: expected 9 targets")
+
+    doc, _ = probe("cap-8", CAP, "--fptr-cfg-max-targets=8")
+    f = facet(doc.get("subjects", []), "run::ctx")
+    check(f.get("fixpoint") == "capped", f"cap-8: fixpoint={f.get('fixpoint')}")
+    check(f.get("layer") == "L0", f"cap-8: AST L0 fallback layer={f.get('layer')}")
+
+    # Item 2/D31 item 4: an unsupported RHS is a per-carrier top element,
+    # not a sticky cap.  It makes only that call unresolved and keeps the
+    # fixpoint quiescent; a later strong update still clears it.
+    doc, _ = probe("partial", PARTIAL)
+    f = facet(doc.get("subjects", []), "addr_of::ctx")
+    check(set(f.get("sites", [{}])[0].get("targets", [])) == {"use_int", "use_dbl"},
+          "addr_of: &f plus direct target must survive")
+    for entity in ("deref_ptr::ctx", "call_returned::ctx"):
+        f = facet(doc.get("subjects", []), entity)
+        check(f.get("state") == "unresolved",
+              f"{entity}: unsupported RHS must leave the call unresolved")
+        check(f.get("fixpoint") == "quiescent",
+              f"{entity}: unsupported RHS must not be reported as capped")
+
+    # Item 3: an unguarded alternative suppresses the guarded one.
+    doc, text = probe("mixed-guard", MIXED)
+    f = facet(doc.get("subjects", []), "run::ctx")
+    check("[always] use_int" in text,
+          "mixed-guard: unguarded alternative did not win over the guarded one")
+    check(len(f.get("sites", [{}])[0].get("targets", [])) == 2,
+          "mixed-guard: expected two resolution targets")
+
+    # Item 4: default-only, case range and default fallthrough guards.
+    doc, text = probe("switch-guards", SWITCH)
+    check("only_default::ctx : void * => use_int" in text,
+          "default-only switch must be unguarded")
+    check("[(k >= 2 && k <= 4)] use_int" in text and
+          "[(!(k >= 2 && k <= 4))] use_dbl" in text,
+          "case range must cover both bounds and its negation")
+    check("[(!(k == 0))] use_int" in text and
+          "[(k == 0)] use_dbl" in text,
+          "default fallthrough must preserve the origin guard")
+
+    # Item 5: D30 correlation is evidence-derived, not hard-coded.
+    for name, source, expected in (
+        ("single-view", SINGLE_VIEW, "single-view"),
+        ("object-correlated", OBJECT_CORRELATED, "object-correlated"),
+    ):
+        doc, _ = probe(name, source)
+        f = facet(doc.get("subjects", []), "run::ctx")
+        check(f.get("dispatchCorrelation") == expected,
+              f"{name}: dispatchCorrelation={f.get('dispatchCorrelation')}")
+        site = (f.get("sites") or [{}])[0]
+        check(site.get("dispatchCorrelation") == expected,
+              f"{name}: site dispatchCorrelation={site.get('dispatchCorrelation')}")
+
+    # Item 6: D29 labels are keyed by call site, not by target name.
+    doc, _ = probe("fn-cast", FN_CAST)
+    for entity in ("run::ctx", "via_addr::ctx", "via_deref::ctx"):
+        site_rows = sites(doc, entity)
+        check(bool(site_rows), f"{entity}: no indirect call site")
+        check(all(s.get("ubKind") == "param-type-incompatible" for s in site_rows),
+              f"{entity}: expected param-type-incompatible at each site")
+    check(all(s.get("ubKind") == "none" for s in sites(doc, "run::lp")),
+          "run::lp: compatible site must not inherit the target label")
+
+    # Item 7: fixpoint is reported per subject, not TU-wide.
+    doc, _ = probe("per-function", PER_FUNCTION, "--fptr-cfg-max-targets=8")
+    check(facet(doc.get("subjects", []), "capped::ctx").get("fixpoint") == "capped",
+          "capped::ctx: expected fixpoint=capped")
+    check(facet(doc.get("subjects", []), "normal::ctx").get("fixpoint") == "quiescent",
+          "normal::ctx: unrelated function must stay quiescent")
+
+if failures:
+    for failure in failures:
+        print(f"FAIL: {failure}", file=sys.stderr)
+    sys.exit(1)
+print("fptr M2 review fixes smoke: ok")
