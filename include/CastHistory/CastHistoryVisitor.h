@@ -13041,12 +13041,13 @@ public:
             transferred.attachPath =
                 normalizeObs(composeObsPath(prefix, calleeUse.attachPath));
             transferred.guard = combineGuards(alt.guard, calleeUse.guard);
-            // M2a (owner-approved 2026-11-25): a same-TU function-pointer
-            // target-selection guard is a route guard, not the callee leaf's
-            // own guard.  Clear the copied leaf metadata so recordPointerUse()
-            // preserves it as the effective paper guard instead of preferring
-            // the known-unconditional leaf guard.
-            transferred.operationLocalGuardKnown = false;
+            // Review r2 item 9: only a target-selection route guard should
+            // clear the copied leaf metadata.  With no `alt.guard` there is
+            // no route guard, so the callee leaf's known local guard stays
+            // authoritative and recordPointerUse() does not fall back to the
+            // combined transfer guard.
+            if (alt.guard && !alt.guard->text.empty())
+              transferred.operationLocalGuardKnown = false;
             transferred.span = sourceSpan(edge.loc);
 
             transferred.detail =

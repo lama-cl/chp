@@ -173,6 +173,19 @@ int run(int k, void *ctx) {
 }
 """
 
+LOCAL_GUARD = r"""
+typedef int (*handler_t)(void *);
+static int guarded_leaf(void *p) {
+  int *q = 0;
+  if (p) q = p;
+  return *q;
+}
+int run(void *ctx) {
+  handler_t h = guarded_leaf;
+  return h(ctx);
+}
+"""
+
 SINGLE_VIEW = r"""
 typedef int (*handler_t)(void *);
 static int use_a(void *p) { int *q = p; return *q; }
@@ -331,6 +344,22 @@ with tempfile.TemporaryDirectory(prefix="fptr-m2-review-") as tmp:
                       "--fptr-cfg-max-guard-alternatives=8")
     check("[always] use_int" in text and "[[*]]" not in text,
           "guard-absorbed: unguarded alternative must not be widened away")
+
+    # Item 9: an unguarded same-TU fnptr transfer must not turn the callee
+    # leaf's local guard into a route guard.  The expected values are the
+    # pre-M2 output captured from a clean worktree at 65d984c3.
+    doc, text = probe("local-guard", LOCAL_GUARD)
+    f = facet(doc.get("subjects", []), "run::ctx")
+    check(f.get("state") == "exact" and f.get("layer") == "L0",
+          "local-guard: unguarded fnptr call must stay resolved at L0")
+    check("[p] attach=int *" in text and "[p] deref" in text,
+          "local-guard: callee leaf local guard must survive transfer")
+    subject = next(s for s in doc.get("subjects", [])
+                   if s.get("entity") == "run::ctx")
+    check(subject.get("primaryCategory") == "MonomorphicActiveSpecialization",
+          "local-guard: category changed from pre-M2 output")
+    check(subject.get("history", {}).get("guarded") is True,
+          "local-guard: guarded bit changed from pre-M2 output")
 
     # Item 5: D30 correlation is evidence-derived, not hard-coded.
     for name, source, expected in (
