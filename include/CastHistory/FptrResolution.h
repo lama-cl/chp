@@ -630,20 +630,21 @@ public:
   // S8 reports per-subject evidence: a cap in one function must not mark an
   // unrelated function's facet as capped (review item 7).
   llvm::StringRef terminationReason(const clang::FunctionDecl *fd) const {
-    return fd && cappedFunctions.count(fd) ? llvm::StringRef("capped")
-                                           : llvm::StringRef("quiescent");
+    return fd && cappedFunctions.count(canonicalFunctionKey(fd))
+               ? llvm::StringRef("capped")
+               : llvm::StringRef("quiescent");
   }
   void markCapped(const clang::FunctionDecl *fd = nullptr) {
     capped = true;
     if (fd)
-      cappedFunctions.insert(fd);
+      cappedFunctions.insert(canonicalFunctionKey(fd));
   }
   void markApproximated(const clang::FunctionDecl *fd) {
     if (fd)
-      approximatedFunctions.insert(fd);
+      approximatedFunctions.insert(canonicalFunctionKey(fd));
   }
   bool isApproximated(const clang::FunctionDecl *fd) const {
-    return fd && approximatedFunctions.count(fd) != 0;
+    return fd && approximatedFunctions.count(canonicalFunctionKey(fd)) != 0;
   }
 
   // D31 Slot(key) resolution: the TU-wide set of functions assigned to a
@@ -682,6 +683,19 @@ public:
   }
 
 private:
+  // Review r2 item 6: prototypes and definitions are different FunctionDecl
+  // nodes.  Store and query solver facts against the definition when one is
+  // available, so a cap recorded while solving the body is visible to S8 even
+  // when the subject is reached through a forward declaration.
+  static const clang::FunctionDecl *
+  canonicalFunctionKey(const clang::FunctionDecl *fd) {
+    if (!fd)
+      return nullptr;
+    if (const clang::FunctionDecl *definition = fd->getDefinition())
+      return definition;
+    return fd->getCanonicalDecl();
+  }
+
   llvm::DenseMap<const clang::Expr *, FptrCFGEntry> entries;
   llvm::DenseMap<const clang::ValueDecl *,
                  llvm::SmallVector<const clang::FunctionDecl *, 4>>

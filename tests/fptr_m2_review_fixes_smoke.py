@@ -217,6 +217,9 @@ static int h5(void *p) { int *q = p; return *q; }
 static int h6(void *p) { int *q = p; return *q; }
 static int h7(void *p) { int *q = p; return *q; }
 static int h8(void *p) { int *q = p; return *q; }
+// Item 6: the prototype is a different Decl node from the definition.  A cap
+// recorded on the definition must still be reported on the definition subject.
+int capped(int k, void *ctx);
 int capped(int k, void *ctx) {
   handler_t cb = h0;
   switch (k) {
