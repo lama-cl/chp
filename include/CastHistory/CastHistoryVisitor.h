@@ -25587,8 +25587,12 @@ private:
 
     // M2a (S6): CFG-derived targets replace the AST L0 maps for this callee.
     if (const FptrCFGEntry *cfgEntry = fptrCFGTableForLookup().lookup(expr)) {
+      // r2 review F5: a partial set (Top/Param also reaches) is not a target
+      // set.  Every consumer either specializes or records dependencies for
+      // specialization, so returning it would reintroduce the unsound
+      // category; with no specialization, no dependency edge is needed.
       if (cfgEntry->incomplete)
-        return out; // r2 review F5: partial set, do not specialize
+        return out;
       for (const FptrCFGTarget &target : cfgEntry->targets)
         if (target.decl)
           out.insert(target.decl);

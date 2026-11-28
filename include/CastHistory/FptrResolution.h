@@ -804,6 +804,22 @@ private:
   // r2 review F4: every carrier key is canonical, so `extern T g;` and the
   // later definition `T g = f;` are the same slot.  Locals and parameters are
   // their own canonical decl.
+  // `NULL`, `(void *)0`, and also `(handler_t)0`, which is a null pointer
+  // value although C does not call it a null pointer constant.
+  bool isNullConstant(const clang::Expr *expr) const {
+    if (!expr || expr->isValueDependent())
+      return false;
+    if (expr->isNullPointerConstant(context,
+                                    clang::Expr::NPC_ValueDependentIsNotNull) !=
+        clang::Expr::NPCK_NotNull)
+      return true;
+    if (!expr->getType()->isPointerType())
+      return false;
+    const auto *il =
+        llvm::dyn_cast<clang::IntegerLiteral>(expr->IgnoreParenCasts());
+    return il && il->getValue().isZero();
+  }
+
   static const clang::ValueDecl *canonicalCarrier(const clang::ValueDecl *vd) {
     return FptrCFGTable::slotKey(vd);
   }
@@ -841,12 +857,16 @@ private:
   // Returns false when some part is not a designator (a copy from another
   // carrier, a call, a load, ...): the caller must then add Top for the slot
   // instead of trusting the partial set (r2 review F1).
-  static bool collectRhsFunctions(const clang::Expr *expr,
-                                  llvm::SmallVector<const clang::FunctionDecl *, 4>
-                                      &functions,
-                                  bool &hasNull) {
+  bool collectRhsFunctions(const clang::Expr *expr,
+                           llvm::SmallVector<const clang::FunctionDecl *, 4>
+                               &functions,
+                           bool &hasNull) const {
     if (!expr)
       return false;
+    if (isNullConstant(expr)) { // `NULL`, `(handler_t)0`, `(void *)0`
+      hasNull = true;
+      return true;
+    }
     if (const auto *ile =
             llvm::dyn_cast<clang::InitListExpr>(expr->IgnoreParenImpCasts())) {
       bool decomposed = true;
@@ -938,6 +958,27 @@ private:
   // statement of its body with no earlier return/goto.  Only these allow a
   // strong update at a call; every other summarized write is weak.
   llvm::DenseMap<const clang::FunctionDecl *, CarrierSet> mustWriteSlots;
+
+  // A clang builtin (printf, memcpy, __builtin_expect, ...) cannot name a
+  // TU global; it can reach a carrier only through a pointer or callback
+  // argument, so it is opaque only when it receives one.
+  static bool isCarrierFreeBuiltinCall(const clang::CallExpr *call) {
+    const clang::FunctionDecl *direct = call->getDirectCallee();
+    if (!direct || direct->getBuiltinID() == 0)
+      return false;
+    for (const clang::Expr *arg : call->arguments()) {
+      if (!arg)
+        continue;
+      if (isFnPtrCarrierType(arg->getType()))
+        return false;
+      clang::QualType t = arg->IgnoreParenImpCasts()->getType();
+      if (const auto *ptr = t->getAs<clang::PointerType>())
+        if (ptr->getPointeeType()->isVoidType() ||
+            isFnPtrCarrierType(ptr->getPointeeType()))
+          return false; // `memcpy(&h, ...)`, `memset(&g, ...)`
+    }
+    return true;
+  }
 
   static bool containsEarlyExit(const clang::Stmt *stmt) {
     if (!stmt)
@@ -1391,6 +1432,11 @@ private:
   llvm::SmallVector<FptrCFGTarget, 4>
   targetsOf(const clang::Expr *expr, FptrPathState &state) const {
     llvm::SmallVector<FptrCFGTarget, 4> out;
+    if (isNullConstant(expr)) {
+      out.push_back(
+          makeElement(FptrElementKind::Null, "null", "", state.pathGuards));
+      return out;
+    }
     const clang::Expr *e = fptrStripFunctionValueCasts(expr);
     if (!e) {
       // D31: an unsupported RHS is lost information for this carrier only.
@@ -1797,6 +1843,26 @@ private:
           collectLocalSlots(fd->getBody());
     }
 
+    // Address-of a static-storage carrier anywhere outside a function body,
+    // e.g. `static handler_t *pp = &g;` (review iteration 2).
+    std::function<void(const clang::Stmt *)> noteFileScopeAddrOf =
+        [&](const clang::Stmt *stmt) {
+          if (!stmt)
+            return;
+          if (const auto *uo = llvm::dyn_cast<clang::UnaryOperator>(stmt))
+            if (uo->getOpcode() == clang::UO_AddrOf)
+              if (const clang::ValueDecl *vd = carrierDeclFromExpr(uo->getSubExpr()))
+                if (globalFptrVars.count(vd)) {
+                  addressTakenSlots.insert(vd);
+                  slotTop.insert(vd);
+                }
+          for (const clang::Stmt *child : stmt->children())
+            noteFileScopeAddrOf(child);
+        };
+    for (const clang::Decl *decl : tu->decls())
+      if (const auto *vd = llvm::dyn_cast<clang::VarDecl>(decl))
+        noteFileScopeAddrOf(vd->getInit());
+
     // Pass 2: per-function global writes, callees, escapes.
     llvm::DenseMap<const clang::FunctionDecl *,
                    llvm::SmallPtrSet<const clang::FunctionDecl *, 4>>
@@ -1815,9 +1881,12 @@ private:
           const clang::FunctionDecl *direct = call->getDirectCallee();
           const clang::FunctionDecl *definition =
               direct ? direct->getDefinition() : nullptr;
+          // A weak definition may be replaced at link time.
+          if (definition && definition->isWeak())
+            definition = nullptr;
           if (definition)
             callees[fd].insert(definition);
-          else
+          else if (!isCarrierFreeBuiltinCall(call))
             opaqueFunctions.insert(fd);
         }
         // r2 review F6: any address-of a carrier is an escape, not only a
@@ -2136,7 +2205,11 @@ private:
         definition = direct->getDefinition();
       // r2 review F2: only a callee whose transitive effect is known gets a
       // summary; everything else clobbers every global, as before.
-      const bool opaque = !definition || opaqueFunctions.count(definition);
+      if (definition && definition->isWeak())
+        definition = nullptr;
+      const bool carrierFreeBuiltin = !definition && isCarrierFreeBuiltinCall(call);
+      const bool opaque = !carrierFreeBuiltin &&
+                          (!definition || opaqueFunctions.count(definition));
       auto summary = opaque ? functionFptrWrites.end()
                             : functionFptrWrites.find(definition);
       for (const auto &global : globalFptrVars) {
@@ -2338,8 +2411,11 @@ private:
           const auto *vd = carrierDeclFromExpr(bo->getLHS());
           if (vd)
             state.values[vd] = targetsOf(bo->getRHS(), state);
-          else if (isFnPtrCarrierType(bo->getLHS()->getType()))
-            applyIndirectStore(state); // `*pp = f`, `s->fp = f`
+          else if (!llvm::isa<clang::DeclRefExpr>(
+                       bo->getLHS()->IgnoreParenImpCasts()))
+            // `*pp = f`, `s->fp = f`, `*(void **)&h = ...`: any store
+            // through an lvalue may alias an escaped carrier.
+            applyIndirectStore(state);
           continue;
         }
 

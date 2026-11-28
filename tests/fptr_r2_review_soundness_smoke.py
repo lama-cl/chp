@@ -107,6 +107,33 @@ int run(void *ctx) { return g(ctx); }""",
   return h(ctx);
 }""",
     "ternary-callee": """int run(int c, void *ctx) { return (c ? use_int : use_dbl)(ctx); }""",
+    # Iteration 2: `NULL` and `(handler_t)0` are null, not Top.
+    "null-macro": """static handler_t g = (void *)0;
+void set(void) { g = use_int; }
+int run(void *ctx) { return g(ctx); }""",
+    "null-cast": """static handler_t g;
+static void r(int c) { g = use_dbl; if (c) g = (handler_t)0; }
+int run(int c, void *ctx) { g = use_int; r(c); return g(ctx); }""",
+    # Iteration 2: `&g` in a file-scope initializer escapes g.
+    "file-scope-addr": """static handler_t g = use_int;
+static handler_t *pp = &g;
+void set(void) { *pp = use_dbl; }
+int run(void *ctx) { return g(ctx); }""",
+    # Iteration 2: a store through a non-fn-ptr lvalue kills an escaped local.
+    "void-store": """int run(void *ctx) {
+  handler_t h = use_int;
+  *(void **)&h = (void *)use_dbl;
+  return h(ctx);
+}""",
+    # Iteration 2: a weak definition may be replaced at link time.
+    "weak-callee": """static handler_t g;
+__attribute__((weak)) void reconf(void) { g = use_dbl; }
+int run(void *ctx) { g = use_int; reconf(); return g(ctx); }""",
+    # Iteration 2: a carrier-free builtin keeps the callee's summary.
+    "builtin-callee": """int printf(const char *, ...);
+static handler_t g;
+static void reconf(void) { g = use_dbl; printf("x"); }
+int run(void *ctx) { g = use_int; reconf(); return g(ctx); }""",
     # F8: a widened [*] candidate merging into an absorbed [] target inside a
     # loop must not flip the flag and re-enqueue the join forever.
     "guard-loop": """int run(int n, int k, void *ctx) {
@@ -149,10 +176,17 @@ EXPECT: dict[str, tuple[str, str | None, list[str] | None, str]] = {
     "ternary-cast": ("set", None, ["use_dbl", "use_int"], "none"),
     "ternary-callee": ("set", None, ["use_dbl", "use_int"], "none"),
     "guard-loop": ("exact", None, ["use_int"], "none"),
+    "null-macro": ("exact", "L1", ["use_int"], "may"),
+    "null-cast": ("exact", None, ["use_dbl"], "may"),
+    "file-scope-addr": ("unresolved", None, None, "none"),
+    "void-store": ("unresolved", None, None, "none"),
+    "weak-callee": ("unresolved", None, None, "none"),
+    "builtin-callee": ("exact", None, ["use_dbl"], "none"),
 }
 
 UNRESOLVED_NOT_MONO = {"top-partial", "escape-ptr", "escape-store", "extern",
-                       "global-addr", "copy-rhs"}
+                       "global-addr", "copy-rhs", "file-scope-addr",
+                       "void-store", "weak-callee"}
 GUARDED = {"ternary-cast", "ternary-callee"}
 
 
