@@ -36,6 +36,13 @@ llvm::cl::opt<bool> IncludeImplicit(
     llvm::cl::init(true),
     llvm::cl::cat(CastHistoryCategory));
 
+llvm::cl::opt<unsigned> FptrCfgMaxTargets(
+    "fptr-cfg-max-targets",
+    llvm::cl::desc("Maximum function-pointer targets per CFG call site before the result is capped (default: 64)"),
+    llvm::cl::init(FptrCFGSolver::DefaultMaxTargets),
+    llvm::cl::value_desc("count"),
+    llvm::cl::cat(CastHistoryCategory));
+
 llvm::cl::opt<bool> DumpDebug(
     "debug-dump",
     llvm::cl::desc("Emit extra debug output to stderr"),
@@ -621,6 +628,18 @@ public:
 
     visitor.reportAnalysisProgress("ast-traversal", true);
     const auto traversalStartedAt = std::chrono::steady_clock::now();
+
+    // M2a (S1): fptr-only CFG pre-pass.  The solver records no observations
+    // and never mutates visitor state; S6 consults its table during traversal.
+    {
+      FptrCFGSolver solver(context, FptrCfgMaxTargets);
+      FptrCFGTable table = solver.solve();
+      if (AnalysisProgress && AnalysisProgressVerbose)
+        llvm::errs() << "fptr-cfg-fixpoint=" << table.terminationReason()
+                     << "\n";
+      visitor.setFptrCFGTable(std::move(table));
+    }
+
     visitor.TraverseDecl(context.getTranslationUnitDecl());
     visitor.addRuntimeAstTraversalMilliseconds(
         static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(

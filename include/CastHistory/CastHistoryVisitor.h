@@ -13041,6 +13041,12 @@ public:
             transferred.attachPath =
                 normalizeObs(composeObsPath(prefix, calleeUse.attachPath));
             transferred.guard = combineGuards(alt.guard, calleeUse.guard);
+            // M2a (owner-approved 2026-11-25): a same-TU function-pointer
+            // target-selection guard is a route guard, not the callee leaf's
+            // own guard.  Clear the copied leaf metadata so recordPointerUse()
+            // preserves it as the effective paper guard instead of preferring
+            // the known-unconditional leaf guard.
+            transferred.operationLocalGuardKnown = false;
             transferred.span = sourceSpan(edge.loc);
 
             transferred.detail =
@@ -14830,6 +14836,58 @@ public:
       const Expr *calleeExpr, const FunctionDecl *target) const {
     if (!target)
       return std::nullopt;
+
+    // M2a (S6): CFG edge-label evidence.  The solver stores condition Expr*
+    // plus polarity; text is rendered here with the visitor's own printer so
+    // it stays byte-identical with existing guard output.
+    const Expr *cfgKey = stripFunctionValueCasts(calleeExpr);
+    if (!cfgKey)
+      cfgKey = calleeExpr;
+    const FptrCFGEntry *cfgEntry = fptrCFGTableForLookup().lookup(cfgKey);
+    if (!cfgEntry)
+      cfgEntry = fptrCFGTableForLookup().lookup(calleeExpr);
+    if (cfgEntry) {
+      for (const FptrCFGTarget &candidate : cfgEntry->targets) {
+        if (candidate.decl != target)
+          continue;
+        std::vector<std::string> alternatives;
+        bool sawUnguarded = false;
+        for (const FptrGuardConjunction &conjunction :
+             candidate.guardAlternatives) {
+          std::string text;
+          for (const FptrGuardEvidence &evidence : conjunction) {
+            const std::string condition = exprToString(evidence.condition);
+            if (condition.empty())
+              continue;
+            const std::string piece = evidence.polarity
+                                          ? condition
+                                          : "!(" + condition + ")";
+            text += text.empty() ? "(" + piece + ")" : " && (" + piece + ")";
+          }
+          if (conjunction.empty()) {
+            // A genuinely empty conjunction means this target is reachable
+            // without any guard on that path.
+            sawUnguarded = true;
+          } else if (!text.empty()) {
+            alternatives.push_back(text);
+          }
+        }
+        // An empty conjunction means the target is reachable without any
+        // guard.  Reporting one of the guarded alternatives would turn an
+        // always-reachable target into a conditionally reachable one.
+        if (sawUnguarded || alternatives.empty())
+          return std::nullopt;
+        if (alternatives.size() == 1)
+          return Guard{alternatives.front(), "if-then"};
+        std::string joined;
+        for (size_t i = 0; i < alternatives.size(); ++i) {
+          if (i)
+            joined += " || ";
+          joined += "(" + alternatives[i] + ")";
+        }
+        return Guard{joined, "disj"};
+      }
+    }
 
     if (auto fieldGuard =
             functionPointerFieldSelectionGuardForTarget(calleeExpr, target))
@@ -21403,9 +21461,15 @@ public:
         {"paperWildness", paperWildnessJson(paper)},
         {"semanticMediation", semanticMediationJson(mediation)}};
     // fptr seam S8 (06-backbone-contract.md): reporting-only facet.
+    IndirectCallResolutionFacet resolution =
+        buildIndirectCallResolutionFacet(
+            uses, metrics.numHORefs > 0, fptrCallbackFormalsClosed(fd), fd,
+            fptrCFGTableForLookup().terminationReason(fd),
+            fptrCFGTableForLookup().callElementMap());
+    annotateDispatchCorrelation(resolution, uses, fd,
+                                fptrCFGTableForLookup());
     subject["indirectCallResolution"] =
-        indirectCallResolutionJson(buildIndirectCallResolutionFacet(
-            uses, metrics.numHORefs > 0, fptrCallbackFormalsClosed(fd)));
+        indirectCallResolutionJson(resolution);
     if (entity.kind == EntityKey::Kind::FieldEntity)
       subject["fieldStorage"] = paperFieldStorageJson(entity);
     return subject;
@@ -21813,7 +21877,7 @@ public:
     }
 
     return json::Object{
-        {"schemaVersion", static_cast<int64_t>(10)}, // v10: indirectCallResolution (fptr M1, S8)
+        {"schemaVersion", static_cast<int64_t>(11)}, // v11: S8 facet ubKind/dispatch/fixpoint (fptr M2b)
         {"schemaName", "cast-history-tu-paper-facts"},
         {"toolVersion", "cast-history-dev"},
         {"tu",
@@ -23678,6 +23742,10 @@ public:
     os << llvm::formatv("{0:2}\n", value);
   }
 
+  // M2a (D24/S1): hand the CFG pre-pass table to the visitor.
+  void setFptrCFGTable(FptrCFGTable table) { fptrCFGTable = std::move(table); }
+  const FptrCFGTable &fptrCFGTableForLookup() const { return fptrCFGTable; }
+
 private:
 
   // C6g4x1/C6g4x1b: diagnose local AST pointer-use insertions that share one
@@ -24122,6 +24190,8 @@ private:
   std::unordered_map<const ValueDecl *, std::set<const FunctionDecl *>>
       functionPointerTargetSets;
 
+  // M2a (D24): table built by the S1 CFG pre-pass; read-only during traversal.
+  FptrCFGTable fptrCFGTable;
 
   // C5a field-sensitive function-pointer target state.  The payload mirrors
   // functionPointerTargetSets, but is keyed by syntactic field entities such as
@@ -25459,6 +25529,12 @@ private:
     if (!expr)
       return nullptr;
 
+    // M2a (S6): the CFG table is authoritative when it has an entry.  A
+    // multi-target entry has no single value; the set lookup is the sound path.
+    if (const FptrCFGEntry *cfgEntry = fptrCFGTableForLookup().lookup(expr))
+      return cfgEntry->targets.size() == 1 ? cfgEntry->targets.front().decl
+                                           : nullptr;
+
     if (const auto *dre = dyn_cast<DeclRefExpr>(expr)) {
       if (const auto *fd = dyn_cast<FunctionDecl>(dre->getDecl()))
         return fd;
@@ -25493,6 +25569,14 @@ private:
     expr = stripFunctionValueCasts(expr);
     if (!expr)
       return out;
+
+    // M2a (S6): CFG-derived targets replace the AST L0 maps for this callee.
+    if (const FptrCFGEntry *cfgEntry = fptrCFGTableForLookup().lookup(expr)) {
+      for (const FptrCFGTarget &target : cfgEntry->targets)
+        if (target.decl)
+          out.insert(target.decl);
+      return out;
+    }
 
     if (const auto *dre = dyn_cast<DeclRefExpr>(expr)) {
       if (const auto *fd = dyn_cast<FunctionDecl>(dre->getDecl())) {

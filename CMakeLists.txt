@@ -44,6 +44,7 @@ if (NOT LLVM_ENABLE_RTTI AND NOT MSVC)
 endif()
 
 target_link_libraries(cast-history-tool PRIVATE
+  clangAnalysis
   clangAST
   clangBasic
   clangFrontend

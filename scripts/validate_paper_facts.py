@@ -17,8 +17,8 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional, Sequence
 
 SCHEMA_NAME = "cast-history-tu-paper-facts"
-CURRENT_SCHEMA_VERSION = 9
-SUPPORTED_SCHEMA_VERSIONS = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10}
+CURRENT_SCHEMA_VERSION = 11
+SUPPORTED_SCHEMA_VERSIONS = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}
 OUTER_POINTER_KINDS = {
     "void-data-pointer", "nonvoid-data-pointer", "function-pointer",
     "not-pointer", "unknown",
@@ -40,6 +40,14 @@ RESOLUTION_STATE_ORDER = {
     "external-modeled": 3, "set": 4, "parametric": 5, "exact": 5,
 }
 RESOLUTION_LAYER_ORDER = {layer: rank for rank, layer in enumerate(RESOLUTION_LAYERS)}
+# M2b (schema v11): optional additive vocabulary; absence is not an error.
+UB_KINDS = {"none", "param-type-incompatible", "signature-incompatible"}
+DISPATCH_CORRELATIONS = {
+    "single-view", "object-correlated", "per-iteration-subject", "unrelated",
+}
+FIXPOINT_KINDS = {"quiescent", "capped"}
+UNDEF_KINDS = {"none", "undef", "null", "null,undef"}
+UNDEF_MODES = {"none", "may", "must"}
 CATEGORIES = {
     "OpaqueTransportOrViewOnly",
     "MonomorphicActiveSpecialization",
@@ -132,6 +140,14 @@ def validate_indirect_resolution(path: Path, where: str, res: Any, callback_stat
     if not isinstance(res.get("signatureMismatch"), bool):
         error(path, f"{where}.signatureMismatch must be boolean")
         errors += 1
+    for key, vocabulary in (("ubKind", UB_KINDS),
+                            ("dispatchCorrelation", DISPATCH_CORRELATIONS),
+                            ("fixpoint", FIXPOINT_KINDS),
+                            ("indirectCallUndef", UNDEF_MODES),
+                            ("indirectCallUndefKind", UNDEF_KINDS)):
+        if key in res and res[key] not in vocabulary:
+            error(path, f"{where}.{key} is outside the fixed vocabulary")
+            errors += 1
     if not isinstance(sites, list):
         error(path, f"{where}.sites must be an array")
         return errors + 1
@@ -178,6 +194,13 @@ def validate_indirect_resolution(path: Path, where: str, res: Any, callback_stat
                 error(path, f"{sw}.{flag} must be boolean")
                 errors += 1
         mismatch = mismatch or site.get("signatureMismatch") is True
+        for key, vocabulary in (("ubKind", UB_KINDS),
+                                ("dispatchCorrelation", DISPATCH_CORRELATIONS),
+                                ("undefKind", UNDEF_KINDS),
+                                ("undefMode", UNDEF_MODES)):
+            if key in site and site[key] not in vocabulary:
+                error(path, f"{sw}.{key} is outside the fixed vocabulary")
+                errors += 1
         composition = site.get("indirectHistoryComposition")
         if composition not in HISTORY_COMPOSITIONS:
             error(path, f"{sw}.indirectHistoryComposition is outside the fixed vocabulary")
