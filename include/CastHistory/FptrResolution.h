@@ -1406,7 +1406,15 @@ private:
         break;
       }
     }
-    if (!found || index > 1)
+    if (!found)
+      return std::nullopt;
+    // D31 item 3: switch successors are identified by their CFG label, not
+    // by their position.  A three-arm switch has successors at indices 0, 1
+    // and 2; rejecting the last one would leave that arm unguarded.  The
+    // index restriction remains for IfStmt and ternary terminators, where
+    // successor 0/1 is the true/false polarity.
+    const bool switchEdge = terminator && llvm::isa<clang::SwitchStmt>(terminator);
+    if (index > 1 && !switchEdge)
       return std::nullopt;
     if (terminator && llvm::isa<clang::IfStmt>(terminator)) {
       const clang::Expr *condition =

@@ -136,6 +136,22 @@ int default_fallthrough(int k, void *ctx) {
 }
 """
 
+SWITCH_THREE = r"""
+typedef int (*handler_t)(void *);
+static int use_int(void *p) { int *q = p; return *q; }
+static int use_dbl(void *p) { double *q = p; return (int)*q; }
+static int use_lng(void *p) { long *q = p; return (int)*q; }
+int run(int k, void *ctx) {
+  handler_t cb;
+  switch (k) {
+  case 0: cb = use_int; break;
+  case 1: cb = use_dbl; break;
+  default: cb = use_lng; break;
+  }
+  return cb(ctx);
+}
+"""
+
 SINGLE_VIEW = r"""
 typedef int (*handler_t)(void *);
 static int use_a(void *p) { int *q = p; return *q; }
@@ -267,6 +283,16 @@ with tempfile.TemporaryDirectory(prefix="fptr-m2-review-") as tmp:
     check("[(!(k == 0))] use_int" in text and
           "[(k == 0)] use_dbl" in text,
           "default fallthrough must preserve the origin guard")
+
+    # Item 3: the third switch successor (index 2) must keep its case label.
+    doc, text = probe("switch-three", SWITCH_THREE)
+    f = facet(doc.get("subjects", []), "run::ctx")
+    check(set(f.get("sites", [{}])[0].get("targets", [])) ==
+          {"use_int", "use_dbl", "use_lng"},
+          "switch-three: expected all three labelled targets")
+    for label in ("[(k == 0)] use_int", "[(k == 1)] use_dbl",
+                  "[(!(k == 1 || k == 0))] use_lng"):
+        check(label in text, f"switch-three: missing guard {label}")
 
     # Item 5: D30 correlation is evidence-derived, not hard-coded.
     for name, source, expected in (
