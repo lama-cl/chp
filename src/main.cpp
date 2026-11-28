@@ -43,6 +43,13 @@ llvm::cl::opt<unsigned> FptrCfgMaxTargets(
     llvm::cl::value_desc("count"),
     llvm::cl::cat(CastHistoryCategory));
 
+llvm::cl::opt<unsigned> FptrCfgMaxGuardAlternatives(
+    "fptr-cfg-max-guard-alternatives",
+    llvm::cl::desc("Maximum CFG guard alternatives per element before the guard widens to [*] (default: 64)"),
+    llvm::cl::init(FptrCFGSolver::DefaultMaxGuardAlternatives),
+    llvm::cl::value_desc("count"),
+    llvm::cl::cat(CastHistoryCategory));
+
 llvm::cl::opt<bool> DumpDebug(
     "debug-dump",
     llvm::cl::desc("Emit extra debug output to stderr"),
@@ -632,7 +639,8 @@ public:
     // M2a (S1): fptr-only CFG pre-pass.  The solver records no observations
     // and never mutates visitor state; S6 consults its table during traversal.
     {
-      FptrCFGSolver solver(context, FptrCfgMaxTargets);
+      FptrCFGSolver solver(context, FptrCfgMaxTargets,
+                           FptrCfgMaxGuardAlternatives);
       FptrCFGTable table = solver.solve();
       if (AnalysisProgress && AnalysisProgressVerbose)
         llvm::errs() << "fptr-cfg-fixpoint=" << table.terminationReason()

@@ -152,6 +152,27 @@ int run(int k, void *ctx) {
 }
 """
 
+GUARD_BLOWUP = r"""
+typedef int (*handler_t)(void *);
+static int use_int(void *p) { int *q = p; return *q; }
+int run(int k, void *ctx) {
+  handler_t cb = use_int;
+  switch (k) {
+  case 0: cb = use_int; break;
+  case 1: cb = use_int; break;
+  case 2: cb = use_int; break;
+  case 3: cb = use_int; break;
+  case 4: cb = use_int; break;
+  case 5: cb = use_int; break;
+  case 6: cb = use_int; break;
+  case 7: cb = use_int; break;
+  case 8: cb = use_int; break;
+  default: cb = use_int; break;
+  }
+  return cb(ctx);
+}
+"""
+
 SINGLE_VIEW = r"""
 typedef int (*handler_t)(void *);
 static int use_a(void *p) { int *q = p; return *q; }
@@ -293,6 +314,20 @@ with tempfile.TemporaryDirectory(prefix="fptr-m2-review-") as tmp:
     for label in ("[(k == 0)] use_int", "[(k == 1)] use_dbl",
                   "[(!(k == 1 || k == 0))] use_lng"):
         check(label in text, f"switch-three: missing guard {label}")
+
+    # Item 5: guard overflow widens to [*] instead of truncating.  The
+    # unguarded alternative must still win when it is present.
+    doc, text = probe("guard-blowup", GUARD_BLOWUP,
+                      "--fptr-cfg-max-guard-alternatives=8")
+    f = facet(doc.get("subjects", []), "run::ctx")
+    check("[[*]] use_int" in text,
+          "guard-blowup: overflow must render a widened [*] guard")
+    check(f.get("state") == "exact" and f.get("fixpoint") == "quiescent",
+          "guard-blowup: widening must not become a target cap")
+    doc, text = probe("guard-absorbed", MIXED,
+                      "--fptr-cfg-max-guard-alternatives=8")
+    check("[always] use_int" in text and "[[*]]" not in text,
+          "guard-absorbed: unguarded alternative must not be widened away")
 
     # Item 5: D30 correlation is evidence-derived, not hard-coded.
     for name, source, expected in (

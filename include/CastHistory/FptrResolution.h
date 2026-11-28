@@ -562,6 +562,9 @@ struct FptrGuardEvidence {
   // unguarded fact.  It must stay unguarded on later CFG iterations; the
   // empty conjunction is only the unrefined entry guard and can be labelled.
   bool absorbed = false;
+  // D31.c: the guard-alternative cap widened this path to `[*]` (some path,
+  // guard unknown).  It is a may-guard, not the absorbing unconditional `[]`.
+  bool unknown = false;
 };
 
 using FptrGuardConjunction = llvm::SmallVector<FptrGuardEvidence, 2>;
@@ -697,10 +700,21 @@ public:
   // target overflow must never silently drop a reachable function.
   static constexpr unsigned DefaultMaxTargets = 64;
 
+  // Default guard-alternative capacity.  D31.c measures this on bench after
+  // the relevance rule; until that data is available 64 is a conservative
+  // choice (the same order as the target cap, well above the 8-alternative
+  // examples) and overflow widens to `[*]` instead of dropping a path.
+  static constexpr unsigned DefaultMaxGuardAlternatives = 64;
+
   explicit FptrCFGSolver(clang::ASTContext &context,
-                         unsigned maxTargets = DefaultMaxTargets)
+                         unsigned maxTargets = DefaultMaxTargets,
+                         unsigned maxGuardAlternatives =
+                             DefaultMaxGuardAlternatives)
       : context(context),
-        maxTargets(maxTargets ? maxTargets : DefaultMaxTargets) {}
+        maxTargets(maxTargets ? maxTargets : DefaultMaxTargets),
+        maxGuardAlternatives(maxGuardAlternatives
+                                 ? maxGuardAlternatives
+                                 : DefaultMaxGuardAlternatives) {}
 
   FptrCFGTable solve() {
     FptrCFGTable table;
@@ -712,8 +726,6 @@ public:
   }
 
 private:
-  static constexpr unsigned MaxGuardAlternatives = 8;
-
   using CarrierSet = llvm::DenseSet<const clang::ValueDecl *>;
 
   struct FptrGlobalWrite {
@@ -817,6 +829,12 @@ private:
 
   clang::ASTContext &context;
   unsigned maxTargets;
+  unsigned maxGuardAlternatives;
+  // Set when a guard-alternative set had to be widened to `[*]` in the
+  // current function.  It is reset per function and only marks the function
+  // approximated; unlike a target/cap overflow it does not invalidate the
+  // CFG entry.
+  bool guardOverflow = false;
 
   // D31: TU-wide facts used at S1.  They are collected before solving so that
   // the transfer functions stay local to one CFG element.
@@ -938,10 +956,25 @@ private:
     return FptrGuardConjunction{FptrGuardEvidence{nullptr, true, true}};
   }
 
+  static bool isUnknown(const FptrGuardEvidence &evidence) {
+    return evidence.unknown;
+  }
+
+  static bool isUnknownConjunction(const FptrGuardConjunction &conjunction) {
+    return conjunction.size() == 1 && isUnknown(conjunction.front());
+  }
+
+  static FptrGuardConjunction unknownConjunction() {
+    // D31.c `[*]`: some path, guard unknown.  Not absorbed, not `[]`.
+    return FptrGuardConjunction{FptrGuardEvidence{nullptr, true, false, true}};
+  }
+
   static bool sameEvidence(const FptrGuardEvidence &a,
                            const FptrGuardEvidence &b) {
     if (a.absorbed || b.absorbed)
       return a.absorbed == b.absorbed;
+    if (a.unknown || b.unknown)
+      return a.unknown == b.unknown;
     return a.condition == b.condition && a.polarity == b.polarity;
   }
 
@@ -956,6 +989,8 @@ private:
                                const FptrGuardEvidence &b) {
       if (a.absorbed != b.absorbed)
         return !a.absorbed && b.absorbed;
+      if (a.unknown != b.unknown)
+        return !a.unknown && b.unknown;
       if (a.condition != b.condition)
         return std::less<const clang::Expr *>()(a.condition, b.condition);
       return a.polarity < b.polarity;
@@ -970,7 +1005,8 @@ private:
   static bool isComplementPair(const FptrGuardConjunction &a,
                                const FptrGuardConjunction &b) {
     if (a.size() != b.size() || a.empty() || isAbsorbedConjunction(a) ||
-        isAbsorbedConjunction(b))
+        isAbsorbedConjunction(b) || isUnknownConjunction(a) ||
+        isUnknownConjunction(b))
       return false;
     size_t differing = 0;
     for (size_t i = 0; i < a.size(); ++i) {
@@ -1013,7 +1049,7 @@ private:
   // D31: a pure union of two guard-alternative sets.  Keeping this functional
   // makes the CFG worklist idempotent; an in-place merge can oscillate between
   // [] and [g] when both edges of a branch revisit the same join.
-  static llvm::SmallVector<FptrGuardConjunction, 4>
+  llvm::SmallVector<FptrGuardConjunction, 4>
   mergeGuardLists(const llvm::SmallVector<FptrGuardConjunction, 4> &a,
                   const llvm::SmallVector<FptrGuardConjunction, 4> &b) {
     if (a.empty())
@@ -1071,8 +1107,13 @@ private:
       if (!changed)
         break;
     }
-    if (work.size() > MaxGuardAlternatives)
-      work.truncate(MaxGuardAlternatives);
+    // D31.c: never truncate silently.  A widened `[*]` means "some path,
+    // guard unknown": it counts as may, is not the absorbing `[]`, and makes
+    // the function approximated without discarding its CFG entry.
+    if (work.size() > maxGuardAlternatives) {
+      guardOverflow = true;
+      return llvm::SmallVector<FptrGuardConjunction, 4>{unknownConjunction()};
+    }
     return work;
   }
 
@@ -1085,6 +1126,12 @@ private:
       // unrefined entry [] is different: the first branch labels it.
       if (isAbsorbedConjunction(conjunction)) {
         addUniqueConjunction(out, absorbedConjunction());
+        continue;
+      }
+      // A widened `[*]` already says the guard is unknown.  Adding the next
+      // branch's atom to it would invent correlation evidence.
+      if (llvm::any_of(conjunction, isUnknown)) {
+        addUniqueConjunction(out, conjunction);
         continue;
       }
       if (conjunction.empty()) {
@@ -1112,9 +1159,9 @@ private:
            a.qualifiedName == b.qualifiedName && a.reason == b.reason;
   }
 
-  static bool mergeTargets(llvm::SmallVector<FptrCFGTarget, 4> &dst,
-                           const llvm::SmallVector<FptrCFGTarget, 4> &src,
-                           unsigned maxTargets, bool &overflow) {
+  bool mergeTargets(llvm::SmallVector<FptrCFGTarget, 4> &dst,
+                    const llvm::SmallVector<FptrCFGTarget, 4> &src,
+                    unsigned maxTargets, bool &overflow) {
     bool changed = false;
     for (const FptrCFGTarget &candidate : src) {
       FptrCFGTarget *existing = nullptr;
@@ -1123,12 +1170,16 @@ private:
           existing = &target;
           break;
         }
+      const bool candidateUnknown =
+          llvm::any_of(candidate.guardAlternatives, isUnknownConjunction);
       if (!existing) {
         if (dst.size() >= maxTargets) {
           overflow = true;
           continue;
         }
-        dst.push_back(candidate);
+        FptrCFGTarget added = candidate;
+        added.guardUnknown = added.guardUnknown || candidateUnknown;
+        dst.push_back(std::move(added));
         changed = true;
         continue;
       }
@@ -1136,7 +1187,16 @@ private:
           mergeGuardLists(existing->guardAlternatives,
                           candidate.guardAlternatives);
       if (!sameGuardList(existing->guardAlternatives, mergedGuards)) {
-        existing->guardAlternatives = std::move(mergedGuards);
+        existing->guardAlternatives = mergedGuards;
+        changed = true;
+      }
+      // Recompute from the current guards: a later absorbed `[]` or
+      // complement merge can remove the widened path.  A sticky flag would
+      // keep reporting `[*]` after the guard is known again.
+      const bool mergedUnknown =
+          llvm::any_of(mergedGuards, isUnknownConjunction);
+      if (existing->guardUnknown != mergedUnknown) {
+        existing->guardUnknown = mergedUnknown;
         changed = true;
       }
       if (candidate.viaBackEdge && !existing->viaBackEdge) {
@@ -1151,8 +1211,8 @@ private:
     return changed;
   }
 
-  static bool mergeState(FptrPathState &dst, const FptrPathState &src,
-                         unsigned maxTargets, bool &overflow) {
+  bool mergeState(FptrPathState &dst, const FptrPathState &src,
+                  unsigned maxTargets, bool &overflow) {
     bool changed = false;
     llvm::SmallVector<FptrGuardConjunction, 4> mergedPathGuards =
         mergeGuardLists(dst.pathGuards, src.pathGuards);
@@ -1665,6 +1725,7 @@ private:
     const auto *fd = llvm::dyn_cast<clang::FunctionDecl>(decl);
     if (!fd || !fd->doesThisDeclarationHaveABody() || fd->isImplicit())
       return;
+    guardOverflow = false;
     if (hasUnsupportedControlFlow(fd->getBody())) {
       table.markApproximated(fd); // goto/combined control flow: M2c; logical: AST path
       return;                     // S6 falls back to the unchanged AST path
@@ -2013,6 +2074,8 @@ private:
       table.markApproximated(fd);
       return;
     }
+    if (guardOverflow)
+      table.markApproximated(fd);
 
     for (const auto &kv : callTargets) {
       FptrCFGEntry entry;

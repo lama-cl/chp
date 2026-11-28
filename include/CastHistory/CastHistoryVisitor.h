@@ -14852,10 +14852,17 @@ public:
           continue;
         std::vector<std::string> alternatives;
         bool sawUnguarded = false;
+        bool sawUnknown = false;
         for (const FptrGuardConjunction &conjunction :
              candidate.guardAlternatives) {
           std::string text;
           for (const FptrGuardEvidence &evidence : conjunction) {
+            // D31.c: a widened `[*]` is a may-guard with unknown condition.
+            // Do not render it as an unconditional path or invent text.
+            if (evidence.unknown) {
+              sawUnknown = true;
+              continue;
+            }
             const std::string condition = exprToString(evidence.condition);
             if (condition.empty())
               continue;
@@ -14873,9 +14880,13 @@ public:
           }
         }
         // An empty conjunction means the target is reachable without any
-        // guard.  Reporting one of the guarded alternatives would turn an
-        // always-reachable target into a conditionally reachable one.
-        if (sawUnguarded || alternatives.empty())
+        // guard.  It absorbs `[*]`: an unconditional path is known, not
+        // unknown.  Otherwise a widened guard stays a guarded may-path.
+        if (sawUnguarded)
+          return std::nullopt;
+        if (sawUnknown || candidate.guardUnknown)
+          return Guard{"[*]", "unknown"};
+        if (alternatives.empty())
           return std::nullopt;
         if (alternatives.size() == 1)
           return Guard{alternatives.front(), "if-then"};
