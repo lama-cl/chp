@@ -597,6 +597,9 @@ struct FptrCFGEntry {
   llvm::SmallVector<FptrCFGTarget, 4> targets; // sorted by D21 key
   bool approximated = false;
   bool capped = false;
+  // r2 review F5: a Top or Param element also reaches the call, so `targets`
+  // is a partial set.  S6 must not specialize on it.
+  bool incomplete = false;
 };
 
 class FptrCFGTable {
@@ -610,8 +613,14 @@ public:
       // The visitor strips before lookup, so the stripped key wins when the
       // raw and stripped expressions differ.  Never overwrite a richer entry.
       auto it = entries.find(key);
-      if (it == entries.end() || entry.targets.size() > it->second.targets.size())
+      if (it == entries.end()) {
         entries[key] = entry;
+        continue;
+      }
+      const bool incomplete = it->second.incomplete || entry.incomplete;
+      if (entry.targets.size() > it->second.targets.size())
+        it->second = entry;
+      it->second.incomplete = incomplete; // never lose partiality
     }
   }
 
@@ -649,21 +658,37 @@ public:
 
   // D31 Slot(key) resolution: the TU-wide set of functions assigned to a
   // global/static carrier, plus whether static zero-init contributes null.
+  //
+  // Keys are canonical VarDecls (r2 review F4): redeclarations of one global
+  // share a single solution.  `hasTop` marks a slot whose TU-wide writes are
+  // not fully known (extern without a definition here, address taken, or an
+  // RHS that is not a function/null designator).
   void setSlotSolution(const clang::ValueDecl *slot,
                        llvm::SmallVector<const clang::FunctionDecl *, 4> functions,
-                       bool hasNull) {
+                       bool hasNull, bool hasTop = false) {
+    slot = slotKey(slot);
     slotFunctions[slot] = std::move(functions);
     if (hasNull)
       slotNull.insert(slot);
+    if (hasTop)
+      slotTop.insert(slot);
   }
   llvm::ArrayRef<const clang::FunctionDecl *>
   slotFunctionsFor(const clang::ValueDecl *slot) const {
-    auto it = slotFunctions.find(slot);
+    auto it = slotFunctions.find(slotKey(slot));
     return it == slotFunctions.end() ? llvm::ArrayRef<const clang::FunctionDecl *>()
                                      : llvm::ArrayRef<const clang::FunctionDecl *>(it->second);
   }
   bool slotHasNull(const clang::ValueDecl *slot) const {
-    return slot && slotNull.count(slot) != 0;
+    return slot && slotNull.count(slotKey(slot)) != 0;
+  }
+  bool slotHasTop(const clang::ValueDecl *slot) const {
+    return slot && slotTop.count(slotKey(slot)) != 0;
+  }
+  static const clang::ValueDecl *slotKey(const clang::ValueDecl *slot) {
+    if (const auto *var = llvm::dyn_cast_or_null<clang::VarDecl>(slot))
+      return var->getCanonicalDecl();
+    return slot;
   }
 
   // D31: non-function elements that reach each indirect call, keyed by the
@@ -701,6 +726,7 @@ private:
                  llvm::SmallVector<const clang::FunctionDecl *, 4>>
       slotFunctions;
   llvm::DenseSet<const clang::ValueDecl *> slotNull;
+  llvm::DenseSet<const clang::ValueDecl *> slotTop;
   FptrCallElementMap callElements;
   llvm::DenseSet<const clang::FunctionDecl *> approximatedFunctions;
   llvm::DenseSet<const clang::FunctionDecl *> cappedFunctions;
@@ -746,6 +772,7 @@ private:
     const clang::ValueDecl *carrier = nullptr;
     llvm::SmallVector<const clang::FunctionDecl *, 4> functions;
     bool hasNull = false;
+    bool hasTop = false; // an RHS that is not a function/null designator
   };
 
   static bool isFnPtrCarrierType(clang::QualType type) {
@@ -770,7 +797,15 @@ private:
     if (!dre)
       return nullptr;
     const auto *vd = llvm::dyn_cast<clang::ValueDecl>(dre->getDecl());
-    return vd && isFnPtrCarrierType(vd->getType()) ? vd : nullptr;
+    return vd && isFnPtrCarrierType(vd->getType()) ? canonicalCarrier(vd)
+                                                    : nullptr;
+  }
+
+  // r2 review F4: every carrier key is canonical, so `extern T g;` and the
+  // later definition `T g = f;` are the same slot.  Locals and parameters are
+  // their own canonical decl.
+  static const clang::ValueDecl *canonicalCarrier(const clang::ValueDecl *vd) {
+    return FptrCFGTable::slotKey(vd);
   }
 
   static void collectCarriersFromExpr(const clang::Expr *expr,
@@ -802,32 +837,64 @@ private:
       collectWritesFromStmt(child, out);
   }
 
-  static void collectRhsFunctions(const clang::Expr *expr,
+  // Collects the function/null designators of a slot RHS or initializer.
+  // Returns false when some part is not a designator (a copy from another
+  // carrier, a call, a load, ...): the caller must then add Top for the slot
+  // instead of trusting the partial set (r2 review F1).
+  static bool collectRhsFunctions(const clang::Expr *expr,
                                   llvm::SmallVector<const clang::FunctionDecl *, 4>
                                       &functions,
                                   bool &hasNull) {
     if (!expr)
-      return;
+      return false;
+    if (const auto *ile =
+            llvm::dyn_cast<clang::InitListExpr>(expr->IgnoreParenImpCasts())) {
+      bool decomposed = true;
+      for (const clang::Expr *init : ile->inits())
+        decomposed &= collectRhsFunctions(init, functions, hasNull);
+      if (ile->getNumInits() == 0 || ile->hasArrayFiller())
+        hasNull = true; // `{0}`-style and implicit trailing zero-init
+      return decomposed;
+    }
+    if (llvm::isa<clang::ImplicitValueInitExpr>(expr->IgnoreParenImpCasts())) {
+      hasNull = true;
+      return true;
+    }
     const clang::Expr *e = fptrStripFunctionValueCasts(expr);
     if (!e)
-      return;
+      return false;
+    if (const auto *co = llvm::dyn_cast<clang::ConditionalOperator>(e)) {
+      bool lhs = collectRhsFunctions(co->getTrueExpr(), functions, hasNull);
+      bool rhs = collectRhsFunctions(co->getFalseExpr(), functions, hasNull);
+      return lhs && rhs;
+    }
+    if (const auto *co = llvm::dyn_cast<clang::BinaryConditionalOperator>(e)) {
+      bool lhs = collectRhsFunctions(co->getCommon(), functions, hasNull);
+      bool rhs = collectRhsFunctions(co->getFalseExpr(), functions, hasNull);
+      return lhs && rhs;
+    }
     if (const auto *il = llvm::dyn_cast<clang::IntegerLiteral>(e)) {
-      if (il->getValue().isZero())
+      if (il->getValue().isZero()) {
         hasNull = true;
-      return;
+        return true;
+      }
+      return false;
     }
     if (llvm::isa<clang::CXXNullPtrLiteralExpr>(e)) {
       hasNull = true;
-      return;
+      return true;
     }
     if (const auto *uo = llvm::dyn_cast<clang::UnaryOperator>(e)) {
       if (uo->getOpcode() == clang::UO_AddrOf)
         e = uo->getSubExpr()->IgnoreParenImpCasts();
     }
     if (const auto *dre = llvm::dyn_cast<clang::DeclRefExpr>(e))
-      if (const auto *fd = llvm::dyn_cast<clang::FunctionDecl>(dre->getDecl()))
+      if (const auto *fd = llvm::dyn_cast<clang::FunctionDecl>(dre->getDecl())) {
         if (!llvm::is_contained(functions, fd))
           functions.push_back(fd);
+        return true;
+      }
+    return false;
   }
 
   struct FptrPathState {
@@ -858,6 +925,31 @@ private:
       functionFptrWrites;
   llvm::DenseMap<const clang::FunctionDecl *, CarrierSet>
       escapedLocalsByFunction;
+  // r2 review F2: functions whose transitive effect on globals is unknown
+  // (an indirect call, or a direct call to a function with no body in this
+  // TU).  Every other defined function's `functionFptrWrites` entry is closed
+  // over its callees.
+  llvm::DenseSet<const clang::FunctionDecl *> opaqueFunctions;
+  // r2 review F6: globals whose address is taken.  Writes through the
+  // pointer are not modelled, so they are Top after any call or indirect
+  // store.
+  CarrierSet addressTakenSlots;
+  // Globals a function writes on every path that returns: a top-level
+  // statement of its body with no earlier return/goto.  Only these allow a
+  // strong update at a call; every other summarized write is weak.
+  llvm::DenseMap<const clang::FunctionDecl *, CarrierSet> mustWriteSlots;
+
+  static bool containsEarlyExit(const clang::Stmt *stmt) {
+    if (!stmt)
+      return false;
+    if (llvm::isa<clang::ReturnStmt>(stmt) || llvm::isa<clang::GotoStmt>(stmt) ||
+        llvm::isa<clang::IndirectGotoStmt>(stmt))
+      return true;
+    for (const clang::Stmt *child : stmt->children())
+      if (containsEarlyExit(child))
+        return true;
+    return false;
+  }
 
   // M2b: syntax-only labels for switch/ternary CFG edges.  Cached by AST node
   // so repeated transfers reuse the same Expr* and guard dedup stays stable.
@@ -1207,6 +1299,8 @@ private:
       // Recompute from the current guards: a later absorbed `[]` or
       // complement merge can remove the widened path.  A sticky flag would
       // keep reporting `[*]` after the guard is known again.
+      // r2 review F8: no trailing sticky OR of the candidate flag, which
+      // undid this recompute and kept re-enqueueing joins.
       const bool mergedUnknown =
           llvm::any_of(mergedGuards, isUnknownConjunction);
       if (existing->guardUnknown != mergedUnknown) {
@@ -1215,10 +1309,6 @@ private:
       }
       if (candidate.viaBackEdge && !existing->viaBackEdge) {
         existing->viaBackEdge = true;
-        changed = true;
-      }
-      if (candidate.guardUnknown && !existing->guardUnknown) {
-        existing->guardUnknown = true;
         changed = true;
       }
     }
@@ -1239,6 +1329,18 @@ private:
       changed |= mergeTargets(targets, kv.second, maxTargets, overflow);
     }
     return changed;
+  }
+
+  // The condition key targetsOf uses for a (possibly cast) ternary value.
+  static const clang::Expr *ternaryConditionOf(const clang::Expr *expr) {
+    const clang::Expr *e = expr ? fptrStripFunctionValueCasts(expr) : nullptr;
+    const clang::Expr *cond = nullptr;
+    if (const auto *co = llvm::dyn_cast_or_null<clang::ConditionalOperator>(e))
+      cond = co->getCond();
+    else if (const auto *bco =
+                 llvm::dyn_cast_or_null<clang::BinaryConditionalOperator>(e))
+      cond = bco->getCond();
+    return cond ? cond->IgnoreParenImpCasts() : nullptr;
   }
 
   static const clang::Expr *peelCallable(const clang::Expr *expr) {
@@ -1379,7 +1481,7 @@ private:
       return out;
     }
     if (const auto *vd = llvm::dyn_cast<clang::ValueDecl>(dre->getDecl())) {
-      auto it = state.values.find(vd);
+      auto it = state.values.find(canonicalCarrier(vd));
       if (it != state.values.end())
         return it->second;
     }
@@ -1389,9 +1491,17 @@ private:
 
   static void applyEdge(FptrPathState &state,
                         const std::optional<FptrGuardEvidence> &evidence,
-                        const CarrierSet &relevant) {
-    if (!evidence || relevant.empty())
+                        const CarrierSet &relevant,
+                        bool pathGuardOnly = false) {
+    if (!evidence)
       return;
+    if (relevant.empty()) {
+      // r2 review F9: a ternary used directly as a callee has no carrier, but
+      // its arms still need the edge label on the path guard.
+      if (pathGuardOnly)
+        state.pathGuards = withEvidence(std::move(state.pathGuards), *evidence);
+      return;
+    }
     state.pathGuards = withEvidence(std::move(state.pathGuards), *evidence);
     for (auto &kv : state.values) {
       if (!relevant.count(kv.first))
@@ -1408,7 +1518,8 @@ private:
                             : nullptr;
     const auto *tested = llvm::dyn_cast_or_null<clang::DeclRefExpr>(testExpr);
     const clang::ValueDecl *testedCarrier =
-        tested ? llvm::dyn_cast<clang::ValueDecl>(tested->getDecl()) : nullptr;
+        tested ? canonicalCarrier(llvm::dyn_cast<clang::ValueDecl>(tested->getDecl()))
+               : nullptr;
     if (testedCarrier && relevant.count(testedCarrier)) {
       auto it = state.values.find(testedCarrier);
       if (it != state.values.end()) {
@@ -1632,39 +1743,96 @@ private:
     postOrder.push_back(block);
   }
 
+  // D31 Slot(key) facts for the TU.  Residual risk (documented in
+  // m2.review/rc1.2.4-work/04-validation.md): a global with external linkage
+  // that is *defined* here is treated as TU-closed, so writes from other TUs
+  // are not seen.  An extern declaration without a definition here is Top.
   void prepareTU(FptrCFGTable &table) {
     clang::TranslationUnitDecl *tu = context.getTranslationUnitDecl();
-    for (const clang::Decl *decl : tu->decls()) {
-      const auto *vd = llvm::dyn_cast<clang::VarDecl>(decl);
-      if (vd && vd->hasGlobalStorage() && isFnPtrCarrierType(vd->getType()))
-        globalFptrVars[vd] = !vd->hasInit(); // static storage zero-init
-    }
 
     llvm::DenseMap<const clang::ValueDecl *,
                    llvm::SmallVector<const clang::FunctionDecl *, 4>>
         slotFunctions;
     llvm::DenseSet<const clang::ValueDecl *> slotNull;
+    CarrierSet slotTop;
 
+    // Pass 1 (r2 review F1/F3/F4): every static-storage carrier, at file or
+    // block scope, keyed by its canonical decl, with its initializer.
+    auto noteSlot = [&](const clang::VarDecl *var) {
+      if (!var || !var->hasGlobalStorage() || !isFnPtrCarrierType(var->getType()))
+        return;
+      const clang::VarDecl *canon = var->getCanonicalDecl();
+      if (globalFptrVars.count(canon))
+        return;
+      const clang::VarDecl *initDecl = nullptr;
+      const clang::Expr *init = canon->getAnyInitializer(initDecl);
+      const bool defined =
+          canon->hasDefinition(context) != clang::VarDecl::DeclarationOnly;
+      globalFptrVars[canon] = defined && !init; // static storage zero-init
+      if (!defined)
+        slotTop.insert(canon); // external-definition: writers not visible
+      if (init) {
+        bool hasNull = false;
+        if (!collectRhsFunctions(init, slotFunctions[canon], hasNull))
+          slotTop.insert(canon);
+        if (hasNull)
+          slotNull.insert(canon);
+      }
+    };
+    std::function<void(const clang::Stmt *)> collectLocalSlots =
+        [&](const clang::Stmt *stmt) {
+          if (!stmt)
+            return;
+          if (const auto *ds = llvm::dyn_cast<clang::DeclStmt>(stmt))
+            for (const clang::Decl *d : ds->decls())
+              noteSlot(llvm::dyn_cast<clang::VarDecl>(d));
+          for (const clang::Stmt *child : stmt->children())
+            collectLocalSlots(child);
+        };
+    for (const clang::Decl *decl : tu->decls()) {
+      if (const auto *vd = llvm::dyn_cast<clang::VarDecl>(decl))
+        noteSlot(vd);
+      else if (const auto *fd = llvm::dyn_cast<clang::FunctionDecl>(decl))
+        if (fd->doesThisDeclarationHaveABody() && !fd->isImplicit())
+          collectLocalSlots(fd->getBody());
+    }
+
+    // Pass 2: per-function global writes, callees, escapes.
+    llvm::DenseMap<const clang::FunctionDecl *,
+                   llvm::SmallPtrSet<const clang::FunctionDecl *, 4>>
+        callees;
     for (const clang::Decl *decl : tu->decls()) {
       const auto *fd = llvm::dyn_cast<clang::FunctionDecl>(decl);
       if (!fd || !fd->doesThisDeclarationHaveABody() || fd->isImplicit())
         continue;
+      functionFptrWrites[fd];
+      callees[fd];
 
       std::function<void(const clang::Stmt *)> scan = [&](const clang::Stmt *stmt) {
         if (!stmt)
           return;
         if (const auto *call = llvm::dyn_cast<clang::CallExpr>(stmt)) {
-          CarrierSet &escaped = escapedLocalsByFunction[fd];
-          for (const clang::Expr *arg : call->arguments()) {
-            const auto *uo = llvm::dyn_cast_or_null<clang::UnaryOperator>(
-                arg ? arg->IgnoreParenImpCasts() : nullptr);
-            if (!uo || uo->getOpcode() != clang::UO_AddrOf)
-              continue;
-            if (const clang::ValueDecl *vd = carrierDeclFromExpr(uo->getSubExpr()))
-              if (const auto *var = llvm::dyn_cast<clang::VarDecl>(vd))
+          const clang::FunctionDecl *direct = call->getDirectCallee();
+          const clang::FunctionDecl *definition =
+              direct ? direct->getDefinition() : nullptr;
+          if (definition)
+            callees[fd].insert(definition);
+          else
+            opaqueFunctions.insert(fd);
+        }
+        // r2 review F6: any address-of a carrier is an escape, not only a
+        // direct call argument (`pp = &h; init(pp);`, `s.p = &h`).
+        if (const auto *uo = llvm::dyn_cast<clang::UnaryOperator>(stmt)) {
+          if (uo->getOpcode() == clang::UO_AddrOf)
+            if (const clang::ValueDecl *vd = carrierDeclFromExpr(uo->getSubExpr())) {
+              if (globalFptrVars.count(vd)) {
+                addressTakenSlots.insert(vd);
+                slotTop.insert(vd);
+              } else if (const auto *var = llvm::dyn_cast<clang::VarDecl>(vd)) {
                 if (var->hasLocalStorage())
-                  escaped.insert(vd);
-          }
+                  escapedLocalsByFunction[fd].insert(vd);
+              }
+            }
         }
         if (const auto *bo = llvm::dyn_cast<clang::BinaryOperator>(stmt)) {
           if (bo->getOpcode() == clang::BO_Assign) {
@@ -1672,7 +1840,8 @@ private:
               if (globalFptrVars.count(vd)) {
                 llvm::SmallVector<const clang::FunctionDecl *, 4> functions;
                 bool hasNull = false;
-                collectRhsFunctions(bo->getRHS(), functions, hasNull);
+                const bool decomposed =
+                    collectRhsFunctions(bo->getRHS(), functions, hasNull);
                 auto &writes = functionFptrWrites[fd];
                 FptrGlobalWrite *write = nullptr;
                 for (FptrGlobalWrite &candidate : writes)
@@ -1695,6 +1864,10 @@ private:
                   write->hasNull = true;
                   slotNull.insert(vd);
                 }
+                if (!decomposed) {
+                  write->hasTop = true;
+                  slotTop.insert(vd);
+                }
               }
             }
           }
@@ -1703,6 +1876,68 @@ private:
           scan(child);
       };
       scan(fd->getBody());
+
+      if (const auto *body = llvm::dyn_cast<clang::CompoundStmt>(fd->getBody())) {
+        for (const clang::Stmt *child : body->body()) {
+          if (containsEarlyExit(child))
+            break;
+          const auto *e = llvm::dyn_cast<clang::Expr>(child);
+          const auto *bo = e ? llvm::dyn_cast<clang::BinaryOperator>(
+                                   e->IgnoreParens())
+                             : nullptr;
+          if (bo && bo->getOpcode() == clang::BO_Assign)
+            if (const clang::ValueDecl *vd = carrierDeclFromExpr(bo->getLHS()))
+              if (globalFptrVars.count(vd))
+                mustWriteSlots[fd].insert(vd);
+        }
+      }
+    }
+
+    // r2 review F2: close the write summaries over direct callees.  The sets
+    // only grow, so the fixpoint terminates (bounded by globals x functions)
+    // and recursion is safe.
+    bool changed = true;
+    while (changed) {
+      changed = false;
+      for (auto &kv : callees) {
+        const clang::FunctionDecl *caller = kv.first;
+        for (const clang::FunctionDecl *callee : kv.second) {
+          if (opaqueFunctions.count(callee) && opaqueFunctions.insert(caller).second)
+            changed = true;
+          auto calleeWrites = functionFptrWrites.find(callee);
+          if (calleeWrites == functionFptrWrites.end() || callee == caller)
+            continue;
+          const llvm::SmallVector<FptrGlobalWrite, 4> copy = calleeWrites->second;
+          auto &writes = functionFptrWrites[caller];
+          for (const FptrGlobalWrite &w : copy) {
+            FptrGlobalWrite *dst = nullptr;
+            for (FptrGlobalWrite &candidate : writes)
+              if (candidate.carrier == w.carrier) {
+                dst = &candidate;
+                break;
+              }
+            if (!dst) {
+              writes.push_back(FptrGlobalWrite{});
+              dst = &writes.back();
+              dst->carrier = w.carrier;
+              changed = true;
+            }
+            for (const clang::FunctionDecl *fn : w.functions)
+              if (!llvm::is_contained(dst->functions, fn)) {
+                dst->functions.push_back(fn);
+                changed = true;
+              }
+            if (w.hasNull && !dst->hasNull) {
+              dst->hasNull = true;
+              changed = true;
+            }
+            if (w.hasTop && !dst->hasTop) {
+              dst->hasTop = true;
+              changed = true;
+            }
+          }
+        }
+      }
     }
 
     for (const auto &kv : globalFptrVars) {
@@ -1711,7 +1946,8 @@ private:
       if (it != slotFunctions.end())
         functions = it->second;
       table.setSlotSolution(kv.first, std::move(functions),
-                            kv.second || slotNull.count(kv.first));
+                            kv.second || slotNull.count(kv.first),
+                            slotTop.count(kv.first) != 0);
     }
   }
 
@@ -1783,13 +2019,12 @@ private:
                                   const clang::ValueDecl *vd) {
       if (!rhs || !vd)
         return;
-      const clang::Expr *e = rhs->IgnoreParenImpCasts();
-      const clang::ConditionalOperator *co =
-          llvm::dyn_cast<clang::ConditionalOperator>(e);
-      if (!co || !co->getCond())
-        return;
-      ternaryCarriers[co->getCond()->IgnoreParenImpCasts()].insert(vd);
+      // r2 review F9: strip function-value casts like targetsOf does, and
+      // accept the GNU `c ?: g` form.
+      if (const clang::Expr *cond = ternaryConditionOf(rhs))
+        ternaryCarriers[cond].insert(vd);
     };
+    llvm::DenseSet<const clang::Expr *> ternaryCalleeConditions;
     for (clang::CFGBlock *block : *cfg) {
       for (const clang::CFGElement &element : *block) {
         auto stmtElement = element.getAs<clang::CFGStmt>();
@@ -1812,6 +2047,11 @@ private:
               carrierDefBlocks[vd].insert(block);
               noteTernaryCarrier(bo->getRHS(), vd);
             }
+        if (const auto *call = llvm::dyn_cast<clang::CallExpr>(stmt))
+          if (!call->getDirectCallee())
+            if (const clang::Expr *cond =
+                    ternaryConditionOf(peelCallable(call->getCallee())))
+              ternaryCalleeConditions.insert(cond);
       }
     }
 
@@ -1858,9 +2098,15 @@ private:
           FptrElementKind::Param, "$" + std::to_string(param->getFunctionScopeIndex()),
           "", entryState.pathGuards));
     }
-    for (const auto &kv : globalFptrVars)
+    for (const auto &kv : globalFptrVars) {
+      const auto *var = llvm::dyn_cast<clang::VarDecl>(kv.first);
+      if (var && var->isStaticLocal() &&
+          var->getParentFunctionOrMethod() !=
+              llvm::cast<clang::DeclContext>(fd))
+        continue; // another function's block-scope static: not nameable here
       entryState.values[kv.first].push_back(
           slotElement(kv.first, entryState.pathGuards));
+    }
 
     const unsigned cap = 16u * static_cast<unsigned>(cfg->size());
     unsigned transfers = 0;
@@ -1888,32 +2134,51 @@ private:
       const clang::FunctionDecl *definition = nullptr;
       if (const clang::FunctionDecl *direct = call->getDirectCallee())
         definition = direct->getDefinition();
-      auto summary = definition ? functionFptrWrites.find(definition)
-                                : functionFptrWrites.end();
+      // r2 review F2: only a callee whose transitive effect is known gets a
+      // summary; everything else clobbers every global, as before.
+      const bool opaque = !definition || opaqueFunctions.count(definition);
+      auto summary = opaque ? functionFptrWrites.end()
+                            : functionFptrWrites.find(definition);
       for (const auto &global : globalFptrVars) {
-        FptrGlobalWrite *write = nullptr;
+        if (!state.values.count(global.first))
+          continue; // not live in this function (another function's static)
+        if (opaque || addressTakenSlots.count(global.first)) {
+          setTop(state, global.first, "call-clobbered");
+          continue;
+        }
+        const FptrGlobalWrite *write = nullptr;
         if (summary != functionFptrWrites.end())
-          for (FptrGlobalWrite &candidate : summary->second)
+          for (const FptrGlobalWrite &candidate : summary->second)
             if (candidate.carrier == global.first) {
               write = &candidate;
               break;
             }
-        if (!write) {
-          setTop(state, global.first, "call-clobbered");
-          continue;
-        }
-        auto &values = state.values[global.first];
-        values.clear();
+        if (!write)
+          continue; // the callee and its callees never write this global
+        // Weak update unless the callee itself writes the global on every
+        // path that returns; then every value after the call comes from the
+        // callee's (transitive) writes.
+        auto must = mustWriteSlots.find(definition);
+        const bool strong = must != mustWriteSlots.end() &&
+                            must->second.count(global.first);
+        llvm::SmallVector<FptrCFGTarget, 4> written;
         for (const clang::FunctionDecl *fn : write->functions) {
           FptrCFGTarget element;
           element.decl = fn;
           element.qualifiedName = qualifiedNameOf(fn);
           element.guardAlternatives = state.pathGuards;
-          values.push_back(std::move(element));
+          written.push_back(std::move(element));
         }
         if (write->hasNull)
-          values.push_back(
+          written.push_back(
               makeElement(FptrElementKind::Null, "null", "", state.pathGuards));
+        if (write->hasTop)
+          written.push_back(topElement("callee-unsupported-rhs", state.pathGuards));
+        if (strong)
+          state.values[global.first] = std::move(written);
+        else
+          mergeTargets(state.values[global.first], written, maxTargets,
+                       targetOverflow);
       }
       auto escaped = escapedLocalsByFunction.find(fd);
       if (escaped != escapedLocalsByFunction.end())
@@ -1921,17 +2186,38 @@ private:
           setTop(state, vd, "escaped");
     };
 
+    // r2 review F6: a store through a pointer may write any escaped local or
+    // address-taken global.
+    auto applyIndirectStore = [&](FptrPathState &state) {
+      auto escaped = escapedLocalsByFunction.find(fd);
+      if (escaped != escapedLocalsByFunction.end())
+        for (const clang::ValueDecl *vd : escaped->second)
+          setTop(state, vd, "escaped-store");
+      for (const clang::ValueDecl *vd : addressTakenSlots)
+        if (state.values.count(vd))
+          setTop(state, vd, "escaped-store");
+    };
+
+    // Flags from the latest visit of each call.  The transfer is monotone, so
+    // the last visit sees a superset of earlier states; OR-ing visits would
+    // keep a `must` from a first pass that had not yet seen the loop's
+    // assignment (r2 review F7).
+    llvm::DenseMap<const clang::CallExpr *, FptrCallElements> lastCallFlags;
     auto recordCall = [&](const clang::CallExpr *call,
                           const llvm::SmallVector<FptrCFGTarget, 4> &elements) {
       FptrCallElements flags;
       llvm::SmallVector<FptrCFGTarget, 4> functions;
+      bool definedReaches = false; // some element other than undef/null
+      bool unguardedUndef = false, unguardedNull = false;
       for (const FptrCFGTarget &element : elements) {
         switch (element.kind) {
         case FptrElementKind::Function:
           functions.push_back(element);
+          definedReaches = true;
           break;
         case FptrElementKind::Param:
           flags.hasParam = true;
+          definedReaches = true;
           break;
         case FptrElementKind::Slot: {
           flags.hasSlot = true;
@@ -1942,37 +2228,40 @@ private:
             resolved.guardAlternatives = element.guardAlternatives;
             resolved.viaBackEdge = element.viaBackEdge;
             functions.push_back(std::move(resolved));
+            definedReaches = true;
+          }
+          if (table.slotHasTop(element.slotDecl)) {
+            flags.hasTop = true; // r2 review F1/F4/F6: slot writers unknown
+            definedReaches = true;
           }
           if (table.slotHasNull(element.slotDecl)) {
             functions.push_back(makeElement(FptrElementKind::Null, "null", "",
                                             element.guardAlternatives));
             flags.hasNull = true;
-            flags.nullMust = flags.nullMust || isUnguarded(element);
+            unguardedNull = unguardedNull || isUnguarded(element);
           }
           break;
         }
         case FptrElementKind::Undef:
           flags.hasUndef = true;
-          flags.undefMust = flags.undefMust || isUnguarded(element);
+          unguardedUndef = unguardedUndef || isUnguarded(element);
           break;
         case FptrElementKind::Null:
           flags.hasNull = true;
-          flags.nullMust = flags.nullMust || isUnguarded(element);
+          unguardedNull = unguardedNull || isUnguarded(element);
           break;
         case FptrElementKind::Top:
           flags.hasTop = true;
+          definedReaches = true;
           break;
         }
       }
+      // r2 review F7: `must` only when nothing but undef/null reaches the
+      // call; a path that assigns a target makes the UB path `may`.
+      flags.undefMust = unguardedUndef && !definedReaches;
+      flags.nullMust = unguardedNull && !definedReaches;
       mergeTargets(callTargets[call], functions, maxTargets, targetOverflow);
-      FptrCallElements &stored = callElementFlags[spanKeyFor(call)];
-      stored.hasParam = stored.hasParam || flags.hasParam;
-      stored.hasSlot = stored.hasSlot || flags.hasSlot;
-      stored.hasUndef = stored.hasUndef || flags.hasUndef;
-      stored.hasNull = stored.hasNull || flags.hasNull;
-      stored.hasTop = stored.hasTop || flags.hasTop;
-      stored.undefMust = stored.undefMust || flags.undefMust;
-      stored.nullMust = stored.nullMust || flags.nullMust;
+      lastCallFlags[call] = flags;
     };
 
     auto relevantForEdge =
@@ -2028,6 +2317,11 @@ private:
             const auto *vd = llvm::dyn_cast<clang::VarDecl>(d);
             if (!vd || !isFnPtrCarrierType(vd->getType()))
               continue;
+            // r2 review F3: a block-scope static keeps its value across
+            // calls; its Slot element (seeded at entry) already holds the
+            // initializer, so no strong update and no undef here.
+            if (vd->hasGlobalStorage())
+              continue;
             if (vd->getInit())
               state.values[vd] = targetsOf(vd->getInit(), state);
             else
@@ -2044,6 +2338,8 @@ private:
           const auto *vd = carrierDeclFromExpr(bo->getLHS());
           if (vd)
             state.values[vd] = targetsOf(bo->getRHS(), state);
+          else if (isFnPtrCarrierType(bo->getLHS()->getType()))
+            applyIndirectStore(state); // `*pp = f`, `s->fp = f`
           continue;
         }
 
@@ -2070,7 +2366,12 @@ private:
           continue;
         std::optional<FptrGuardEvidence> evidence = edgeEvidence(block, succ);
         FptrPathState next = state;
-        applyEdge(next, evidence, relevantForEdge(block, succ, evidence));
+        const bool calleeTernaryEdge =
+            evidence && evidence->condition &&
+            ternaryCalleeConditions.count(
+                evidence->condition->IgnoreParenImpCasts());
+        applyEdge(next, evidence, relevantForEdge(block, succ, evidence),
+                  calleeTernaryEdge);
         if (backEdges.count({block, succ}))
           for (auto &kv : next.values)
             for (FptrCFGTarget &target : kv.second)
@@ -2091,9 +2392,24 @@ private:
     if (guardOverflow)
       table.markApproximated(fd);
 
+    for (const auto &kv : lastCallFlags) {
+      FptrCallElements &stored = callElementFlags[spanKeyFor(kv.first)];
+      const FptrCallElements &flags = kv.second;
+      stored.hasParam = stored.hasParam || flags.hasParam;
+      stored.hasSlot = stored.hasSlot || flags.hasSlot;
+      stored.hasUndef = stored.hasUndef || flags.hasUndef;
+      stored.hasNull = stored.hasNull || flags.hasNull;
+      stored.hasTop = stored.hasTop || flags.hasTop;
+      stored.undefMust = stored.undefMust || flags.undefMust;
+      stored.nullMust = stored.nullMust || flags.nullMust;
+    }
     for (const auto &kv : callTargets) {
       FptrCFGEntry entry;
       entry.targets.append(kv.second.begin(), kv.second.end());
+      // r2 review F5: a Top/Param element makes the target set partial.
+      auto flags = lastCallFlags.find(kv.first);
+      if (flags != lastCallFlags.end())
+        entry.incomplete = flags->second.hasTop || flags->second.hasParam;
       finalizeEntry(entry);
       const clang::Expr *raw = kv.first->getCallee();
       table.record(raw, fptrStripFunctionValueCasts(raw), std::move(entry));

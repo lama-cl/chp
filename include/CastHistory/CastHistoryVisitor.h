@@ -25543,9 +25543,12 @@ private:
 
     // M2a (S6): the CFG table is authoritative when it has an entry.  A
     // multi-target entry has no single value; the set lookup is the sound path.
+    // r2 review F5: an incomplete entry (Top/Param also reaches) has no
+    // single answer, even when one concrete target was found.
     if (const FptrCFGEntry *cfgEntry = fptrCFGTableForLookup().lookup(expr))
-      return cfgEntry->targets.size() == 1 ? cfgEntry->targets.front().decl
-                                           : nullptr;
+      return !cfgEntry->incomplete && cfgEntry->targets.size() == 1
+                 ? cfgEntry->targets.front().decl
+                 : nullptr;
 
     if (const auto *dre = dyn_cast<DeclRefExpr>(expr)) {
       if (const auto *fd = dyn_cast<FunctionDecl>(dre->getDecl()))
@@ -25584,6 +25587,8 @@ private:
 
     // M2a (S6): CFG-derived targets replace the AST L0 maps for this callee.
     if (const FptrCFGEntry *cfgEntry = fptrCFGTableForLookup().lookup(expr)) {
+      if (cfgEntry->incomplete)
+        return out; // r2 review F5: partial set, do not specialize
       for (const FptrCFGTarget &target : cfgEntry->targets)
         if (target.decl)
           out.insert(target.decl);
