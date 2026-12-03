@@ -8,7 +8,7 @@
 //
 // @fptr-fact F65 fnptr-cast-one-arm-ubkind
 // @subject   run::ctx
-// @baseline  category=MonomorphicActiveSpecialization callback=ResolvedCallback behavior=ConcreteSpecializedRead types=int* resolution=set@L0 sigmismatch=false ubkind=none dispatch=single-view
+// @baseline  category=MonomorphicActiveSpecialization callback=ResolvedCallback behavior=ConcreteSpecializedRead types=int* resolution=set@L0 sigmismatch=true ubkind=signature-incompatible dispatch=single-view undeffptrcall=none undeffptrkind=none
 // @expected  sigmismatch=true ubkind=signature-incompatible
 typedef int (*handler_t)(void *);
 static int use_int(void *p) { int *q = p; return *q; }

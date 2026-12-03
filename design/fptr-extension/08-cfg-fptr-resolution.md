@@ -119,11 +119,12 @@ Written in cast-history guard notation: `cb = {[g] f1, [!(g)] f2}`.
   keys are `undeffptrcall` and `undeffptrkind`.
 - **Caps.** Past K targets the value becomes `⊤(cap)`. K defaults to 64 and is
   configurable with `--fptr-cfg-max-targets`; the target cap is separate from
-  the guard-alternative cap. On target overflow the function is marked
-  `Approximated` and the table `capped`, so S6 falls back to the AST L0 result
-  instead of recording a partial authoritative set. A guard larger than the
-  guard cap is dropped, with the reason recorded (it then carries no
-  correlation evidence).
+  the guard-alternative cap (`--fptr-cfg-max-guard-alternatives`, default 64).
+  On target overflow the function is marked `Approximated` and the table
+  `capped`, so S6 falls back to the AST L0 result instead of recording a
+  partial authoritative set. On guard-alternative overflow (D31.c), the guard
+  widens to `[*]` (some path, guard unknown; may, not `[]`) and marks the
+  function `Approximated` without discarding its CFG entry or dropping targets.
 - **Symbolic targets.** `Param($k)` is specialised at call sites by the existing `$k.$i` mechanism. `Slot(key)` is resolved by the TU slot solution (§5). `Ret(callsite)` is resolved from the callee summary (§4).
 - **D18 tri-state by construction.** "Killed by an unknown store" is `⊤(unknown)`. "No information" is a symbolic `Slot` or `Param`.
 
@@ -197,7 +198,7 @@ Guards are **evidence, not the classifier** (§6). They show *how* a target was 
 
 ### 3.5 Conditions (priority 2) and goto (priority 3)
 
-- **Conditions.** `if`/`switch` (including fallthrough) and `?:` are implemented in M2b. `&&`/`||` short-circuit labels are deferred with item 9; those functions keep the AST L0 path. Equality refinement `cb == f` on the true edge narrows `cb` to `{f}` (F29, moved from M5). The false edge keeps every incoming element, including `Param`/`Slot`/`⊤`, under `[!(cb == f)]`, so the join does not lose the residual (F57). The null test `if (cb)` / `cb != NULL` removes `null` on the true edge and keeps only `null` on the false edge (F60). It does not refine `undef`: testing an indeterminate value does not define it.
+- **Conditions.** `if`/`switch` (including fallthrough) and `?:` (including nested ternaries, copied carriers, and ternary callees under enclosing `if`s via structural `conjoinGuardLists`) are implemented in M2b. `&&`/`||` short-circuit labels are deferred to M2c; those functions keep the AST L0 path. Equality refinement `cb == f` / `f == cb` (true edge) and `cb != f` (false edge) canonicalizes the carrier, accepts `&f`, narrows to `{f}` while preserving any incoming `undef`, and keeps all incoming elements including `Param`/`Slot`/`⊤` on the non-matching edge (F29, F57). Null tests (`if (cb)`, `!cb`, `cb != NULL/0`, `cb == NULL/0`) remove `null` and mark `Slot` elements `nonNullRefined` on the non-null edge (F60), and keep only `null`/`undef` while synthesizing `null` for `Param`/`Slot`/`⊤` carriers on the null edge; `undef` is never refined. Unmodeled storage callees (`MemberExpr` / `ArraySubscriptExpr`) skip emitting authoritative CFG entries until M3b/M3c so S6/S8 fall through to AST L0 `functionPointerFieldTargetSets` (F25, F40, F41), while `(*cb)(x)` keys normalize via `fptrPeelCallable`. Call-site spans use `getSpellingLoc` so macro-expanded indirect calls retain D31 evidence.
 - **goto.** Forward gotos (the cleanup idiom, F49), backward gotos (retry, F50) and irreducible regions are all just edges. Computed `goto *p` uses clang's indirect-goto block, which has an edge to every address-taken label (sound).
 
 ### 3.6 Termination
@@ -276,7 +277,7 @@ The fptr value gets a cast history like data pointers do. The call-time callee t
 
 Pointer-parameter variance usually works on common ABIs, but it is UB. It is flagged with its reason so that later UB or multi-platform analyses can select it. Transport-only casts carry no flag.
 
-M2b labels are keyed by **call-site span**, not by target name (review item 6). The resolver follows uniquely resolvable local assignments, `&f`, and `(*cb)` callees, and compares the call-time callee type with the target type; arity and variadic differences are both `signature-incompatible`. A compatible site that reaches the same function therefore stays unflagged.
+M2b labels are keyed by **call-site span**, not by target name (review item 6). `fnTypeCastUbKindsWithCFG` evaluates every CFG target reaching each indirect call site (taking the worst `ubKind` across arms, F65), falls back to AST resolution when no complete CFG entry exists, and handles K&R unprototyped calls (`int (*fp)()`) per C17 6.5.2.2p6 by comparing default-promoted argument types against the target signature (F66). Compatible sites reaching the same function therefore stay unflagged. Per-target guard evidence (`targetGuards: [{name, guarded, guards}]`, D8) is emitted on every `indirectCallResolution.sites[]` entry.
 
 ## 8. Cross-TU composition
 
@@ -303,7 +304,7 @@ sequenceDiagram
 | Risk | Mitigation |
 |---|---|
 | two flow models (fptr via CFG, data via AST) disagree | same guard text; `--fptr-cfg-crosscheck` reports CFG vs AST-L0 differences on fixtures and bench |
-| guard explosion | guard cap, then drop to no guard evidence, with the reason |
+| guard explosion | guard cap (`--fptr-cfg-max-guard-alternatives`), widening to `[*]` (D31.c) without dropping targets |
 | runtime | one CFG per function plus a small worklist; budget ≤ 10 % on bench-tcc/bench-3c, measured with the runtime sidecars |
 | on-the-fly call graph does not converge | inner and outer caps; `fixpoint: capped` in the facet and JSON |
 | CFG unavailable for a function | AST L0 fallback plus `Approximated` |

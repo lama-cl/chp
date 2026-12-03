@@ -8,7 +8,7 @@
 //
 // @fptr-fact F62 global-clobbered-by-call-unsound
 // @subject   run::ctx
-// @baseline  category=MonomorphicActiveSpecialization callback=ResolvedCallback behavior=ConcreteSpecializedRead types=int* resolution=exact@L0 sigmismatch=false ubkind=none dispatch=unrelated
+// @baseline  category=MonomorphicActiveSpecialization callback=ResolvedCallback behavior=ConcreteSpecializedRead types=double* resolution=exact@L0 sigmismatch=false ubkind=none dispatch=unrelated undeffptrcall=none undeffptrkind=none
 // @expected  types=double* resolution=exact@L0
 typedef int (*handler_t)(void *);
 static int use_int(void *p) { int *q = p; return *q; }

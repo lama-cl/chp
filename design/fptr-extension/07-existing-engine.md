@@ -8,7 +8,7 @@ Anchors are greppable function names in `include/CastHistory/CastHistoryVisitor.
 
 | Question | Answer |
 |---|---|
-| Is a CFG built? | **No.** No `clang/Analysis/CFG.h`, no basic blocks, no successor lists. `ParentMapContext` is used only by `pointerUseKindForArraySubscript` (read/write direction of `a[i]`). |
+| Is a CFG built? | **For fptr only (M2+):** `FptrCFGSolver` in `FptrResolution.h` runs a `clang::CFG` TU pre-pass (seam S1) and answers S6 lookups. The backbone `CastHistoryVisitor` itself remains AST-structured with no CFG; `ParentMapContext` is used only by `pointerUseKindForArraySubscript`. |
 | How is intra-procedural flow modelled? | **AST-structured, if/else only.** `TraverseIfStmt` snapshots and merges 12 state families. Every other construct is traversed once, in AST order. |
 | Are there SCCs? | **Yes, two Tarjans.** Same-TU: `buildSameTUNamedCallSCCWorklistPlan` over `namedCallEdges`. Project: `tarjan_scc` in `scripts/build_summary_index.py` over `SummaryDependencyEdge`s. |
 | Are there fixpoints? | **Yes, inter-procedural only.** Same-TU two-phase SCC worklist; cross-TU two-phase sweep; optional external driver over import rounds. |
@@ -99,4 +99,4 @@ Today the variable case still gets the right type, because the composition path 
 | switch/loop/early-exit soundness for fptr state | `TraverseIfStmt` snapshot/merge pattern, guard stack | S2–S5 hooks (fptr-only), D23 early exits; option (c) CFG remains the fallback |
 | loop-carried fptr (F17) and prescan | the cap convention (`MaxNamedCallSummaryIters`), termination-reason pattern | its own bounded iteration, reported in text **and** JSON, `Approximated` on cap |
 | cross-TU slot solving | import rounds, index edges, `tarjan_scc` | D22: where the slot solve runs (C++ in import rounds, or the first solver in the Python index) |
-| facet honesty when a cap was hit | termination reasons | future: facet field `fixpoint: converged | capped` (needs G6) |
+| facet honesty when a cap was hit | termination reasons | implemented (M2b/v11): per-subject facet `fixpoint: quiescent | capped` |

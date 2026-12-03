@@ -8,7 +8,7 @@
 //
 // @fptr-fact F34 global-defined-after-use
 // @subject   run::ctx
-// @baseline  category=OpaqueTransportOrViewOnly callback=UnresolvedCallback behavior=CallbackDependentPointer types=-
+// @baseline  category=MonomorphicActiveSpecialization callback=ResolvedCallback behavior=ConcreteSpecializedRead types=int* resolution=exact@L1 sigmismatch=false ubkind=none dispatch=unrelated undeffptrcall=none undeffptrkind=none
 // @expected  category=MonomorphicActiveSpecialization types=int* resolution=exact@L1
 typedef int (*handler_t)(void *);
 

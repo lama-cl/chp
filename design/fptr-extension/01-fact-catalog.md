@@ -137,6 +137,23 @@ These came from the owner's probes (originals kept byte-identical in [`examples/
 | F56 | arity-mismatching fn-type cast | `fptr-56-fnptr-arity-mismatch.c` | M2b | ❌ not flagged |
 | X14 | a.c `lookup` returns via switch; b.c calls `lookup(i)(x)` in a loop | `p145_fptr_xtu_switch_return_in_loop` | M8c | ❌ unresolved |
 
+### Review r2 / D31 additions (2026-11-26 – 2026-12-02)
+
+| ID | Fact | Fixture | Milestone | Status |
+|---|---|---|---|---|
+| F57 | one-armed equality refinement `cb == f` on a formal parameter must keep residual `Param` | `fptr-57-param-eq-refine-one-arm-unsound.c` | M2b / D31 | ✅ `parametric@L0` |
+| F58 | one-armed assignment to a static global must keep `Slot(g)` and static zero-init `null` | `fptr-58-static-global-one-arm-unsound.c` | M2b / M3a / D31 | ✅ `set@L1`, `may/null` |
+| F59 | uninitialized automatic local assigned on one arm reports `may/undef` without weakening target | `fptr-59-uninit-local-one-arm.c` | D31 | ✅ `exact@L0`, `may/undef` |
+| F60 | null-initialized local guarded by `if (h)` removes `null` on true edge (`none`) | `fptr-60-null-check-refinement.c` | D31 | ✅ `exact@L0`, `none` |
+| F61 | address-escaped local (`pick(&h)`) becomes `⊤(escaped)` and `unresolved@-` | `fptr-61-addr-escape-unsound.c` | D31 | ✅ `unresolved@-` |
+| F62 | direct call rewriting global carrier applies callee summary (`use_dbl`) | `fptr-62-global-clobbered-by-call-unsound.c` | M3a / D31 | ✅ `exact@L0`, `double*` |
+| F63 | three-arm switch over `o->tag` with field subject `o->data` | `fptr-63-switch-three-arm-object-guard.c` | M3c (field subject) | ❌ `unresolved@-` (switch labels done; field composition deferred) |
+| F64 | ordinary non-fptr assignments do not invalidate CFG solving | `fptr-64-non-fptr-assign-keeps-cfg.c` | M2b / D31 | ✅ `Guarded`, `set@L0` |
+| F65 | signature-incompatible fn-type cast on one arm only (`ubKind` worst over CFG targets) | `fptr-65-fnptr-cast-one-arm-ubkind.c` | M2b / D29 | ✅ `sigmismatch=true`, `signature-incompatible` |
+| F66 | call through K&R unprototyped `int (*fp)()` with compatible promoted arg (C17 6.5.2.2p6) | `fptr-66-unprototyped-fnptr-call.c` | M2b / D29 | ✅ `sigmismatch=false`, `ubkind=none` |
+| F67 | unrelated 10-arm switch leaves `h` guards unlabelled (control-dependence relevance) | `fptr-67-switch-no-assign-undef-relevance.c` | D31.b | ✅ `exact@L0`, `may/undef`, `quiescent` |
+| F68 | uninitialized automatic local called unconditionally reports `must/undef` | `fptr-68-uninit-call-must.c` | D31 | ✅ `unresolved@-`, `must/undef` |
+
 ## G. Documented, not fixtured (out of scope or no void* impact)
 
 | ID | Pattern | Why not fixtured | Citation |

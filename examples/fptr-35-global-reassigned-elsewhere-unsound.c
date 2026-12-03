@@ -15,7 +15,7 @@
 //
 // @fptr-fact F35 global-reassigned-elsewhere-unsound
 // @subject   run::ctx
-// @baseline  category=MonomorphicActiveSpecialization callback=ResolvedCallback behavior=ConcreteSpecializedRead types=int*
+// @baseline  category=UnguardedMultiTargetActiveReinterpretation callback=ResolvedCallback behavior=MultiTypeRead types=double*,int* resolution=set@L1 sigmismatch=false ubkind=none dispatch=unrelated undeffptrcall=none undeffptrkind=none
 // @expected  category=UnguardedMultiTargetActiveReinterpretation types=double*,int* resolution=set@L1
 typedef int (*handler_t)(void *);
 

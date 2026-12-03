@@ -8,7 +8,7 @@
 //
 // @fptr-fact F66 unprototyped-fnptr-call
 // @subject   run::ctx
-// @baseline  category=MonomorphicActiveSpecialization callback=ResolvedCallback behavior=ConcreteSpecializedRead types=int* resolution=exact@L0 sigmismatch=true ubkind=signature-incompatible dispatch=unrelated
+// @baseline  category=MonomorphicActiveSpecialization callback=ResolvedCallback behavior=ConcreteSpecializedRead types=int* resolution=exact@L0 sigmismatch=false ubkind=none dispatch=unrelated undeffptrcall=none undeffptrkind=none
 // @expected  types=int* resolution=exact@L0 sigmismatch=false ubkind=none
 static int use_int(void *p) { int *q = p; return *q; }
 

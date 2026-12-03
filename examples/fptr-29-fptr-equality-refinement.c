@@ -9,7 +9,7 @@
 //
 // @fptr-fact F29 fptr-equality-refinement
 // @subject   run::ctx
-// @baseline  category=OpaqueTransportOrViewOnly callback=FormalCallbackParameter behavior=CallbackDependentPointer types=-
+// @baseline  category=MonomorphicActiveSpecialization callback=FormalCallbackParameter behavior=ConcreteSpecializedRead types=int* resolution=exact@L0 sigmismatch=false ubkind=none dispatch=unrelated undeffptrcall=none undeffptrkind=none
 // @expected  category=MonomorphicActiveSpecialization types=int* resolution=exact@L0
 typedef int (*handler_t)(void *);
 

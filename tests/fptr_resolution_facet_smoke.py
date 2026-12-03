@@ -142,21 +142,24 @@ with tempfile.TemporaryDirectory(prefix="fptr-facet-") as tmp:
         subject("d", "ExternalUnknown", facet("unresolved", "L2", [site("unresolved", "L2")])),
     ]
     (agg_root / "p" / "new.cast-paper-facts.json").write_text(json.dumps(document(10, subs)), encoding="utf-8")
+    (agg_root / "p" / "v11.cast-paper-facts.json").write_text(
+        json.dumps(document(11, [subject("f", OPAQUE, exact_res)])), encoding="utf-8")
     (agg_root / "p" / "old.cast-paper-facts.json").write_text(
         json.dumps(document(9, [subject("e", OPAQUE, None)])), encoding="utf-8")
     out = td / "out"
     r = subprocess.run([sys.executable, str(aggregator), "--root", str(agg_root), "--out-dir", str(out),
-                        "--project-name", "p"], capture_output=True, text=True)
+                        "--project-name", "p", "--strict"], capture_output=True, text=True)
     check(r.returncode == 0, f"aggregator failed: {r.stderr}")
     tab = out / "category_by_indirect_resolution.csv"
     if tab.exists():
         rows = {row["category"]: row for row in csv.DictReader(tab.open(encoding="utf-8"))}
         o, e = rows[OPAQUE], rows["ExternalUnknown"]
         check(o["none"] == "1", f"opaque none: {o}")
+        check(o["exact"] == "1", f"opaque exact: {o}")
         check(o["parametric(closed)"] == "1", f"opaque parametric(closed): {o}")
         check(o["parametric(open)"] == "1", f"opaque parametric(open): {o}")
         check(o["absent"] == "1", f"opaque absent: {o}")
-        check(o["total"] == "4", f"opaque total: {o}")
+        check(o["total"] == "5", f"opaque total: {o}")
         check(e["unresolved"] == "1" and e["total"] == "1", f"external unknown: {e}")
     else:
         failures.append("category_by_indirect_resolution.csv not written")

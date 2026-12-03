@@ -497,3 +497,29 @@ with `Resolved`/`GuardedResolved` while a site has
 (`primaryCategory` x resolution state, `parametric` split into
 `parametric(closed)` / `parametric(open)`; subjects from pre-v10 files fall
 under `absent`).
+
+## fptr M2b / D31 / schema v11: UB, dispatch correlation, fixpoint, and per-target guards
+
+Paper facts advance to `schemaVersion: 11`. `cast-paper-facts.schema.json`
+enforces `indirectCallResolution` on versions 10 and 11 and requires the
+following additive v11 keys when `schemaVersion == 11`:
+
+- Subject facet (`indirectCallResolution`):
+  - `ubKind`: `none | param-type-incompatible | signature-incompatible` (D29, evaluated over CFG targets and K&R prototypes)
+  - `dispatchCorrelation`: `single-view | object-correlated | per-iteration-subject | unrelated` (D30)
+  - `fixpoint`: `quiescent | capped` (per enclosing function)
+  - `indirectCallUndef`: `none | may | must` (D31)
+  - `indirectCallUndefKind`: `none | undef | null | "null,undef"` (D31)
+- Call-site entries (`indirectCallResolution.sites[]`):
+  - `ubKind`, `dispatchCorrelation`, `undefKind`, `undefMode`
+  - `targetGuards`: deterministic array of `{ name, guarded, guards[] }` carrying per-target call-site guard evidence (D8), emitted alongside `targets[]` and `guarded` for backward compatibility.
+
+All four aggregation scripts (`aggregate_paper_facts.py`,
+`aggregate_declared_pointer_populations.py`,
+`aggregate_void_pointer_reconciliation.py`, and
+`aggregate_void_pointer_relational_facts.py`) accept v10/v11 sidecars under
+`--strict`. `aggregate_paper_facts.py` additionally exports
+`indirect_resolution_layer`, `indirect_resolution_signature_mismatch`,
+`indirect_resolution_ub_kind`, `indirect_resolution_dispatch_correlation`,
+`indirect_resolution_fixpoint`, `indirect_resolution_undef`, and
+`indirect_resolution_undef_kind` to `paper_subject_facts.csv`.

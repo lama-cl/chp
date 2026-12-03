@@ -51,12 +51,14 @@ int run(int c, void *ctx) { g = use_int; outer(c); return g(ctx); }""",
     "must-write": """static handler_t g;
 static void reconfigure(void) { g = use_dbl; }
 int run(void *ctx) { g = use_int; reconfigure(); return g(ctx); }""",
-    # F3: a block-scope static keeps values across calls.
-    "local-static": """int run(void *ctx) {
+    # F3 / C12: a block-scope static keeps values across calls; a second call
+    # after local reassignment sees the strong update while the first call still
+    # sees both initializer and reassigned targets across calls.
+    "local-static": """int run(void *ctx, void *ctx2) {
   static handler_t h = use_int;
   int r = h(ctx);
   h = use_dbl;
-  return r;
+  return r + h(ctx2);
 }""",
     # F4: extern without a definition here is open, never `must null`.
     "extern": """extern handler_t g;
@@ -154,6 +156,68 @@ int run(void *ctx) { g = use_int; reconf(); return g(ctx); }""",
   }
   return cb(ctx);
 }""",
+    # B1: (*h)(ctx) must preserve partial-Top soundness identically to h(ctx).
+    "top-partial-deref": """extern handler_t tab[2];
+int run(int c, int i, void *ctx) {
+  handler_t h = use_int;
+  if (c) h = tab[i];
+  return (*h)(ctx);
+}""",
+    # B4 / C2: != 0 and static-slot null guards clear null UB on true edge.
+    "null-ne-local": """int run(int c, void *ctx) {
+  handler_t h = 0;
+  if (c) h = use_int;
+  if (h != 0) return h(ctx);
+  return 0;
+}""",
+    "null-slot-true": """static handler_t g = 0;
+void set(void) { g = use_int; }
+int run(void *ctx) {
+  if (g) return g(ctx);
+  return 0;
+}""",
+    "null-not-slot-early": """static handler_t g = 0;
+void set(void) { g = use_int; }
+int run(void *ctx) {
+  if (!g) return 0;
+  return g(ctx);
+}""",
+    # B4 / C13: false edge of null check synthesizes Null on Param/Slot.
+    "null-false-param": """int run(handler_t cb, void *ctx) {
+  if (cb) return 0;
+  return cb(ctx);
+}""",
+    "null-false-extern": """extern handler_t g;
+int run(void *ctx) {
+  if (g) return 0;
+  return g(ctx);
+}""",
+    "null-ne-false-param": """int run(handler_t cb, void *ctx) {
+  if (cb != 0) return 0;
+  return cb(ctx);
+}""",
+    # B6: cb == &f, canonical extern carrier, and Undef preservation on cb == f.
+    "eq-addr-of": """int run(handler_t cb, void *ctx) {
+  if (cb == &use_int) return cb(ctx);
+  return 0;
+}""",
+    "eq-extern-canon": """extern handler_t eg;
+int run(void *ctx) {
+  if (eg == use_int) return eg(ctx);
+  return 0;
+}
+handler_t eg = use_dbl;""",
+    "eq-undef-preserve": """int run(void *ctx) {
+  handler_t cb;
+  if (cb == use_int) return cb(ctx);
+  return 0;
+}""",
+    # B5 / C15: macro-expanded indirect call retains D31 callElements.
+    "macro-undef-must": """#define INVOKE_FP(f, x) ((f)(x))
+int run(void *ctx) {
+  handler_t h;
+  return INVOKE_FP(h, ctx);
+}""",
 }
 
 # name -> (state, layer or None, sorted targets or None, undef, extra args)
@@ -168,6 +232,7 @@ EXPECT: dict[str, tuple[str, str | None, list[str] | None, str]] = {
     "extern": ("unresolved", None, None, "none"),
     "extern-defined": ("exact", "L1", ["use_int"], "none"),
     "top-partial": ("unresolved", None, None, "none"),
+    "top-partial-deref": ("unresolved", None, None, "none"),
     "escape-ptr": ("unresolved", None, None, "none"),
     "escape-store": ("unresolved", None, None, "none"),
     "global-addr": ("unresolved", None, None, "none"),
@@ -182,11 +247,21 @@ EXPECT: dict[str, tuple[str, str | None, list[str] | None, str]] = {
     "void-store": ("unresolved", None, None, "none"),
     "weak-callee": ("unresolved", None, None, "none"),
     "builtin-callee": ("exact", None, ["use_dbl"], "none"),
+    "null-ne-local": ("exact", "L0", ["use_int"], "none"),
+    "null-slot-true": ("exact", "L1", ["use_int"], "none"),
+    "null-not-slot-early": ("exact", "L1", ["use_int"], "none"),
+    "null-false-param": ("parametric", "L0", [], "may"),
+    "null-false-extern": ("unresolved", None, [], "may"),
+    "null-ne-false-param": ("parametric", "L0", [], "may"),
+    "eq-addr-of": ("exact", "L0", ["use_int"], "none"),
+    "eq-extern-canon": ("exact", "L0", ["use_int"], "none"),
+    "eq-undef-preserve": ("exact", "L0", ["use_int"], "may"),
+    "macro-undef-must": ("unresolved", None, [], "must"),
 }
 
-UNRESOLVED_NOT_MONO = {"top-partial", "escape-ptr", "escape-store", "extern",
-                       "global-addr", "copy-rhs", "file-scope-addr",
-                       "void-store", "weak-callee"}
+UNRESOLVED_NOT_MONO = {"top-partial", "top-partial-deref", "escape-ptr",
+                       "escape-store", "extern", "global-addr", "copy-rhs",
+                       "file-scope-addr", "void-store", "weak-callee"}
 GUARDED = {"ternary-cast", "ternary-callee"}
 
 
@@ -247,6 +322,14 @@ with tempfile.TemporaryDirectory(prefix="fptr-r2-review-") as tmp:
         if name == "guard-loop":
             check("[[*]]" not in r.stdout,
                   "guard-loop: absorbed [] target must not render [*]")
+        if name == "local-static":
+            s2 = subject(doc, "run::ctx2")
+            f2 = s2.get("indirectCallResolution", {})
+            site2 = (f2.get("sites") or [{}])[0]
+            check(f2.get("state") == "exact" and f2.get("layer") == "L0",
+                  f"local-static: second call state/layer={f2.get('state')}@{f2.get('layer')} want exact@L0")
+            check(sorted(site2.get("targets", [])) == ["use_dbl"],
+                  f"local-static: second call targets={site2.get('targets')} want ['use_dbl']")
 
 if failures:
     for failure in failures:

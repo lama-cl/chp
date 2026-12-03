@@ -9,7 +9,7 @@
 //
 // @fptr-fact F56 fnptr-arity-mismatch
 // @subject   run::ctx
-// @baseline  category=MonomorphicActiveSpecialization callback=ResolvedCallback behavior=ConcreteSpecializedRead types=int* resolution=exact@L0 sigmismatch=false
+// @baseline  category=MonomorphicActiveSpecialization callback=ResolvedCallback behavior=ConcreteSpecializedRead types=int* resolution=exact@L0 sigmismatch=true ubkind=signature-incompatible dispatch=unrelated undeffptrcall=none undeffptrkind=none
 // @expected  resolution=exact@L0 sigmismatch=true ubkind=signature-incompatible
 typedef int (*handler_t)(void *);
 static int use_int(void *p) { int *q = p; return *q; }

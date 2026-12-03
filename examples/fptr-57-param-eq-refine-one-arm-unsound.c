@@ -9,7 +9,7 @@
 //
 // @fptr-fact F57 param-eq-refine-one-arm-unsound
 // @subject   run::ctx
-// @baseline  category=MonomorphicActiveSpecialization callback=FormalCallbackParameter behavior=ConcreteSpecializedRead types=int* resolution=exact@L0 sigmismatch=false ubkind=none dispatch=unrelated
+// @baseline  category=OpaqueTransportOrViewOnly callback=FormalCallbackParameter behavior=CallbackDependentPointer types=- resolution=parametric@L0 sigmismatch=false ubkind=none dispatch=unrelated undeffptrcall=none undeffptrkind=none
 // @expected  resolution=parametric@L0
 typedef int (*handler_t)(void *);
 static int use_int(void *p) { int *q = p; return *q; }

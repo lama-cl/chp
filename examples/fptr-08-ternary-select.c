@@ -7,7 +7,7 @@
 //
 // @fptr-fact F08 ternary-select
 // @subject   run::ctx
-// @baseline  category=OpaqueTransportOrViewOnly callback=UnresolvedCallback behavior=CallbackDependentPointer types=-
+// @baseline  category=GuardedActiveReinterpretation callback=ResolvedCallback behavior=MultiTypeRead types=double*,int* resolution=set@L0 sigmismatch=false ubkind=none dispatch=unrelated undeffptrcall=none undeffptrkind=none
 // @expected  category=GuardedActiveReinterpretation types=double*,int* resolution=set@L0
 typedef int (*handler_t)(void *);
 

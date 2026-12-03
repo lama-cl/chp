@@ -7,7 +7,7 @@
 //
 // @fptr-fact F64 non-fptr-assign-keeps-cfg
 // @subject   run::ctx
-// @baseline  category=OpaqueTransportOrViewOnly callback=UnresolvedCallback behavior=CallbackDependentPointer types=- resolution=unresolved@- sigmismatch=false ubkind=none dispatch=unrelated
+// @baseline  category=GuardedActiveReinterpretation callback=ResolvedCallback behavior=MultiTypeRead types=double*,int* resolution=set@L0 sigmismatch=false ubkind=none dispatch=unrelated undeffptrcall=none undeffptrkind=none
 // @expected  category=GuardedActiveReinterpretation types=double*,int* resolution=set@L0
 typedef int (*handler_t)(void *);
 static int use_int(void *p) { int *q = p; return *q; }

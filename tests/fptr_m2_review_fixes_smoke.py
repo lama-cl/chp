@@ -254,6 +254,151 @@ int run(int a, int b, void *ctx) {
 }
 """
 
+F08_SHAPE = r"""
+typedef int (*handler_t)(void *);
+static int use_int(void *p) { int *q = p; return *q; }
+static int use_dbl(void *p) { double *q = p; return (int)*q; }
+int run(int c, void *ctx) {
+  handler_t cb = c ? use_int : use_dbl;
+  return cb(ctx);
+}
+"""
+
+D2_SHAPE = r"""
+typedef int (*handler_t)(void *);
+static int use_int(void *p) { int *q = p; return *q; }
+static int use_dbl(void *p) { double *q = p; return (int)*q; }
+int run(int g, int c, void *ctx) {
+  handler_t cb = use_int;
+  if (g)
+    cb = c ? use_int : use_dbl;
+  return cb(ctx);
+}
+"""
+
+D3_SHAPE = r"""
+typedef int (*handler_t)(void *);
+static int use_int(void *p) { int *q = p; return *q; }
+static int use_dbl(void *p) { double *q = p; return (int)*q; }
+static int use_lng(void *p) { long *q = p; return (int)*q; }
+int run(int c, int d, void *ctx) {
+  handler_t cb = c ? (d ? use_int : use_dbl) : use_lng;
+  return cb(ctx);
+}
+"""
+
+D4_SHAPE = r"""
+typedef int (*handler_t)(void *);
+static int use_int(void *p) { int *q = p; return *q; }
+static int use_dbl(void *p) { double *q = p; return (int)*q; }
+static int use_lng(void *p) { long *q = p; return (int)*q; }
+int run(int a, int b, int c, void *ctx) {
+  handler_t cb;
+  if (a) cb = use_int; else cb = use_int;
+  if (b)
+    cb = c ? use_dbl : use_lng;
+  return cb(ctx);
+}
+"""
+
+D6_SHAPE = r"""
+typedef int (*handler_t)(void *);
+static int use_int(void *p) { int *q = p; return *q; }
+static int use_dbl(void *p) { double *q = p; return (int)*q; }
+int run(int n, int c, void *ctx) {
+  handler_t cb = use_int;
+  int r = 0;
+  for (int i = 0; i < n; ++i) {
+    if (c) cb = use_int; else cb = use_dbl;
+    r += cb(ctx);
+  }
+  return r;
+}
+"""
+
+D7_SHAPE = r"""
+typedef int (*handler_t)(void *);
+static int use_int(void *p) { int *q = p; return *q; }
+int run(int a, int b, void *ctx) {
+  handler_t cb = use_int;
+  if (a) cb = use_int; else cb = use_int;
+  if (b) cb = 0;
+  return cb(ctx);
+}
+"""
+
+D8_SHAPE = r"""
+typedef int (*handler_t)(void *);
+static int use_int(void *p) { int *q = p; return *q; }
+static int use_dbl(void *p) { double *q = p; return (int)*q; }
+int run(int g, int c, void *ctx) {
+  if (g)
+    return (c ? use_int : use_dbl)(ctx);
+  return 0;
+}
+"""
+
+D9_SHAPE = r"""
+typedef int (*handler_t)(void *);
+static int use_int(void *p) { int *q = p; return *q; }
+static int use_dbl(void *p) { double *q = p; return (int)*q; }
+int run(int c, void *ctx) {
+  handler_t cb;
+  if (c) cb = use_int; else cb = use_dbl;
+  handler_t cb2 = c ? cb : use_dbl;
+  return cb2(ctx);
+}
+"""
+
+D10_SHAPE = r"""
+typedef int (*handler_t)(void *);
+static int use_int(void *p) { int *q = p; return *q; }
+static int use_dbl(void *p) { double *q = p; return (int)*q; }
+static int use_lng(void *p) { long *q = p; return (int)*q; }
+int run(int a, int g, void *ctx) {
+  handler_t cb;
+  if (a) cb = use_int; else cb = use_dbl;
+  handler_t cb2 = use_lng;
+  if (g) cb2 = cb;
+  return cb2(ctx);
+}
+"""
+
+MACRO_CALL = r"""
+typedef int (*handler_t)(void *);
+#define CALL_FPTR(h, x) ((h)(x))
+int run(void *ctx) {
+  handler_t h;
+  return CALL_FPTR(h, ctx);
+}
+"""
+
+DEREF_PARITY = r"""
+typedef int (*handler_t)(void *);
+static int use_int(void *p) { int *q = p; return *q; }
+static int use_dbl(void *p) { double *q = p; return (int)*q; }
+int run_deref(int c, void *ctx) {
+  handler_t cb = use_int;
+  if (c) cb = use_dbl;
+  return (*cb)(ctx);
+}
+"""
+
+F65_F66_SHAPE = r"""
+typedef int (*handler_t)(void *);
+static int use_int(void *p) { int *q = p; return *q; }
+static int bad_arity(void *p, int n) { int *q = p; return *q + n; }
+int run_one_arm_ub(int c, void *ctx) {
+  handler_t h = (handler_t)bad_arity;
+  if (c) h = use_int;
+  return h(ctx);
+}
+int run_kr_ok(void *ctx) {
+  int (*fp)() = use_int;
+  return fp(ctx);
+}
+"""
+
 PER_FUNCTION = r"""
 typedef int (*handler_t)(void *);
 static int h0(void *p) { int *q = p; return *q; }
@@ -380,8 +525,41 @@ with tempfile.TemporaryDirectory(prefix="fptr-m2-review-") as tmp:
     check("[always] use_int" in text and "[[*]]" not in text,
           "guard-absorbed: unguarded alternative must not be widened away")
 
-    # D1/C1: an exact complement collapse is labelable.  A later if labels
-    # the surviving targets and the ternary-of-joins keeps every path.
+    # D1/C1/D2-D10: guard algebra, structural ternary/copy composition, and
+    # truth-table partition oracle over per-target guard metadata (D8).
+    def eval_guard_expr(expr: str, env: dict[str, bool]) -> bool:
+        py = expr.replace("&&", " and ").replace("||", " or ").replace("!", " not ")
+        return bool(eval(py, {"__builtins__": {}}, env))
+
+    def check_partition(name: str, site: dict, atoms: tuple[str, ...],
+                        reach_expr: str | None = None) -> None:
+        tgs = site.get("targetGuards", [])
+        check(bool(tgs), f"{name}: missing D8 targetGuards")
+        if not tgs:
+            return
+        for mask in range(1 << len(atoms)):
+            env = {a: bool((mask >> i) & 1) for i, a in enumerate(atoms)}
+            reachable = True if reach_expr is None else eval_guard_expr(reach_expr, env)
+            active = []
+            for tg in tgs:
+                if not tg.get("guarded"):
+                    active.append(tg["name"])
+                else:
+                    gs = tg.get("guards", [])
+                    if any(eval_guard_expr(g, env) for g in gs):
+                        active.append(tg["name"])
+            if reachable:
+                check(len(active) == 1,
+                      f"{name}: partition violated at {env}: active={active}")
+            else:
+                check(len(active) == 0,
+                      f"{name}: unreachable assignment {env} activated {active}")
+
+    doc, text = probe("f08-shape", F08_SHAPE)
+    check("[(c)]" in text and "[(!(c))]" in text,
+          "f08-shape: ternary arms must print [c] and [!(c)]")
+    check_partition("f08-shape", facet(doc.get("subjects", []), "run::ctx")["sites"][0], ("c",))
+
     doc, text = probe("f36-shape", F36_SHAPE)
     check("[(a) && (!(b))] use_int" in text,
           "f36-shape: use_int guard must be a && !(b)")
@@ -392,15 +570,81 @@ with tempfile.TemporaryDirectory(prefix="fptr-m2-review-") as tmp:
                    if s.get("entity") == "run::ctx")
     check(subject.get("primaryCategory") == "GuardedActiveReinterpretation",
           "f36-shape: category must stay Guarded")
+    check_partition("f36-shape", subject["indirectCallResolution"]["sites"][0], ("a", "b"))
 
     doc, text = probe("c14-shape", C14_SHAPE)
     check("[always] use_int" in text,
           "c14-shape: same target on both arms must print [always]")
+    check_partition("c14-shape", facet(doc.get("subjects", []), "run::ctx")["sites"][0], ("a",))
 
     doc, text = probe("d1-shape", D1_SHAPE)
     check("[(!(b))] use_int" in text,
           "d1-shape: surviving target must gain !(b) after a later if")
     check("[(b)] use_lng" in text, "d1-shape: new target must be guarded by b")
+    check_partition("d1-shape", facet(doc.get("subjects", []), "run::ctx")["sites"][0], ("a", "b"))
+
+    doc, text = probe("d2-shape", D2_SHAPE)
+    check("[(g) && (!(c))]" in text, "d2-shape: use_dbl must be guarded by g && !(c)")
+    check_partition("d2-shape", facet(doc.get("subjects", []), "run::ctx")["sites"][0], ("g", "c"))
+
+    doc, text = probe("d3-shape", D3_SHAPE)
+    for g in ("[(c) && (d)]", "[(c) && (!(d))]", "[(!(c))]"):
+        check(g in text, f"d3-shape: missing guard {g}")
+    check_partition("d3-shape", facet(doc.get("subjects", []), "run::ctx")["sites"][0], ("c", "d"))
+
+    doc, text = probe("d4-shape", D4_SHAPE)
+    for g in ("[(!(b))]", "[(b) && (c)]", "[(b) && (!(c))]"):
+        check(g in text, f"d4-shape: missing guard {g}")
+    check_partition("d4-shape", facet(doc.get("subjects", []), "run::ctx")["sites"][0], ("b", "c"))
+
+    doc, text = probe("d6-shape", D6_SHAPE)
+    f = facet(doc.get("subjects", []), "run::ctx")
+    check(f.get("fixpoint") == "quiescent", "d6-shape: loop fixpoint must be quiescent")
+    check("i < n" not in text, "d6-shape: loop condition must not leak into target guards")
+    check_partition("d6-shape", f["sites"][0], ("c",))
+
+    doc, text = probe("d7-shape", D7_SHAPE)
+    f = facet(doc.get("subjects", []), "run::ctx")
+    check("[(!(b))]" in text, "d7-shape: surviving use_int must be guarded by !(b)")
+    check(f.get("indirectCallUndef") == "may" and f.get("indirectCallUndefKind") == "null",
+          f"d7-shape: expected may/null, got {f.get('indirectCallUndef')}/{f.get('indirectCallUndefKind')}")
+
+    doc, text = probe("d8-shape", D8_SHAPE)
+    check("[(g) && (c)]" in text and "[(g) && (!(c))]" in text,
+          "d8-shape: ternary callee must inherit enclosing if guard")
+    check_partition("d8-shape", facet(doc.get("subjects", []), "run::ctx")["sites"][0], ("g", "c"), reach_expr="g")
+
+    doc, text = probe("d9-shape", D9_SHAPE)
+    f = facet(doc.get("subjects", []), "run::ctx")
+    check(all(tg.get("guarded") is True for tg in f["sites"][0].get("targetGuards", [])),
+          "d9-shape: neither target may become unguarded [always]")
+
+    doc, text = probe("d10-shape", D10_SHAPE)
+    for g in ("[(a) && (g)]", "[(!(a)) && (g)]", "[(!(g))]"):
+        check(g in text, f"d10-shape: missing copy guard {g}")
+    check_partition("d10-shape", facet(doc.get("subjects", []), "run::ctx")["sites"][0], ("a", "g"))
+
+    # C15: macro-expanded indirect call retains D31 callElements.
+    doc, _ = probe("macro-call", MACRO_CALL)
+    f = facet(doc.get("subjects", []), "run::ctx")
+    check(f.get("indirectCallUndef") == "must" and f.get("indirectCallUndefKind") == "undef",
+          f"macro-call: expected must/undef, got {f.get('indirectCallUndef')}/{f.get('indirectCallUndefKind')}")
+
+    # B1: (*cb)(x) normalizes identically to cb(x).
+    doc, text = probe("deref-parity", DEREF_PARITY)
+    f = facet(doc.get("subjects", []), "run_deref::ctx")
+    check(f.get("state") == "set" and sorted(f["sites"][0].get("targets", [])) == ["use_dbl", "use_int"],
+          f"deref-parity: unexpected facet {f}")
+    check_partition("deref-parity", f["sites"][0], ("c",))
+
+    # F65/F66: CFG-aware fn-type cast UB classification + K&R unprototyped call.
+    doc, _ = probe("f65-f66", F65_F66_SHAPE)
+    f65 = facet(doc.get("subjects", []), "run_one_arm_ub::ctx")
+    check(f65.get("signatureMismatch") is True and f65.get("ubKind") == "signature-incompatible",
+          f"f65: unexpected ubKind {f65}")
+    f66 = facet(doc.get("subjects", []), "run_kr_ok::ctx")
+    check(f66.get("signatureMismatch") is False and f66.get("ubKind") == "none",
+          f"f66: unexpected ubKind {f66}")
 
     # Item 9: an unguarded same-TU fnptr transfer must not turn the callee
     # leaf's local guard into a route guard.  The expected values are the

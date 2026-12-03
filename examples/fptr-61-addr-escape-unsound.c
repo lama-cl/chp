@@ -7,7 +7,7 @@
 //
 // @fptr-fact F61 addr-escape-unsound
 // @subject   run::ctx
-// @baseline  category=MonomorphicActiveSpecialization callback=ResolvedCallback behavior=ConcreteSpecializedRead types=int* resolution=exact@L0 sigmismatch=false ubkind=none dispatch=unrelated
+// @baseline  category=OpaqueTransportOrViewOnly callback=UnresolvedCallback behavior=CallbackDependentPointer types=- resolution=unresolved@- sigmismatch=false ubkind=none dispatch=unrelated undeffptrcall=none undeffptrkind=none
 // @expected  resolution=unresolved@-
 typedef int (*handler_t)(void *);
 static int use_int(void *p) { int *q = p; return *q; }

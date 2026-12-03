@@ -10,7 +10,7 @@
 //
 // @fptr-fact F10 loop-backedge-unsound
 // @subject   run::ctx
-// @baseline  category=MonomorphicActiveSpecialization callback=ResolvedCallback behavior=ConcreteSpecializedRead types=int*
+// @baseline  category=UnguardedMultiTargetActiveReinterpretation callback=ResolvedCallback behavior=MultiTypeRead types=double*,int* resolution=set@L0 sigmismatch=false ubkind=none dispatch=unrelated undeffptrcall=none undeffptrkind=none
 // @expected  category=UnguardedMultiTargetActiveReinterpretation types=double*,int* resolution=set@L0
 typedef int (*handler_t)(void *);
 

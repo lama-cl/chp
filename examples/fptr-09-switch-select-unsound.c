@@ -12,7 +12,7 @@
 //
 // @fptr-fact F09 switch-select-unsound
 // @subject   run::ctx
-// @baseline  category=MonomorphicActiveSpecialization callback=ResolvedCallback behavior=ConcreteSpecializedRead types=double*
+// @baseline  category=GuardedActiveReinterpretation callback=ResolvedCallback behavior=MultiTypeRead types=double*,int* resolution=set@L0 sigmismatch=false ubkind=none dispatch=unrelated undeffptrcall=none undeffptrkind=none
 // @expected  category=GuardedActiveReinterpretation types=double*,int* resolution=set@L0
 typedef int (*handler_t)(void *);
 

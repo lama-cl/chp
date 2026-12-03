@@ -11,7 +11,7 @@
 //
 // @fptr-fact F58 static-global-one-arm-unsound
 // @subject   run::ctx
-// @baseline  category=MonomorphicActiveSpecialization callback=ResolvedCallback behavior=ConcreteSpecializedRead types=int* resolution=exact@L0 sigmismatch=false ubkind=none dispatch=unrelated
+// @baseline  category=UnguardedMultiTargetActiveReinterpretation callback=ResolvedCallback behavior=MultiTypeRead types=double*,int* resolution=set@L1 sigmismatch=false ubkind=none dispatch=unrelated undeffptrcall=may undeffptrkind=null
 // @expected  types=double*,int* resolution=set@L1 undeffptrcall=may undeffptrkind=null
 typedef int (*handler_t)(void *);
 static int use_int(void *p) { int *q = p; return *q; }
