@@ -34,7 +34,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, List, Mapping, MutableMapping, Optional, Sequence, Tuple
 
 SCHEMA_NAME = "cast-history-tu-paper-facts"
-SUPPORTED_SCHEMA_VERSIONS = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10}
+SUPPORTED_SCHEMA_VERSIONS = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}
 VERSION = "v9-c6g5f4j-paper-facts-aggregation"
 
 RESOLUTION_COLUMNS = (
@@ -72,7 +72,11 @@ SUBJECT_FIELDS = (
     "field_storage_declaring_type", "field_storage_declaring_canonical_type",
     "field_storage_declaring_file", "field_storage_declaring_line", "field_storage_declaring_column",
     "has_final_history", "canonical_history_id",
-    "indirect_resolution_state", "callback_mediation_state", "callback_is_callback", "callback_resolved_target",
+    "indirect_resolution_state", "indirect_resolution_layer",
+    "indirect_resolution_signature_mismatch", "indirect_resolution_ub_kind",
+    "indirect_resolution_dispatch_correlation", "indirect_resolution_fixpoint",
+    "indirect_resolution_undef", "indirect_resolution_undef_kind",
+    "callback_mediation_state", "callback_is_callback", "callback_resolved_target",
     "callback_field_carrier", "callback_guarded_selection",
     "semantic_mediation_kind", "semantic_mediation_family",
     "history_shape", "history_risk", "history_depth", "history_parallel",
@@ -408,6 +412,7 @@ def flatten_subject(project: str, path: Path, subject: Mapping[str, Any]) -> Dic
     facts = as_obj(subject.get("refinementFacts"))
     callback_mediation = as_obj(subject.get("callbackMediation"))
     callback_flags = as_obj(callback_mediation.get("flags"))
+    indirect_resolution = as_obj(subject.get("indirectCallResolution"))
     semantic_mediation = as_obj(subject.get("semanticMediation"))
     field_storage = as_obj(subject.get("fieldStorage"))
     field_storage_location = as_obj(field_storage.get("storageLocation"))
@@ -448,6 +453,13 @@ def flatten_subject(project: str, path: Path, subject: Mapping[str, Any]) -> Dic
         "callback_field_carrier": bool_value(callback_flags.get("fieldCarrier")),
         "callback_guarded_selection": bool_value(callback_flags.get("guardedSelection")),
         "indirect_resolution_state": resolution_column(subject.get("indirectCallResolution")),
+        "indirect_resolution_layer": indirect_resolution.get("layer", ""),
+        "indirect_resolution_signature_mismatch": bool_value(indirect_resolution.get("signatureMismatch")),
+        "indirect_resolution_ub_kind": indirect_resolution.get("ubKind", ""),
+        "indirect_resolution_dispatch_correlation": indirect_resolution.get("dispatchCorrelation", ""),
+        "indirect_resolution_fixpoint": indirect_resolution.get("fixpoint", ""),
+        "indirect_resolution_undef": indirect_resolution.get("indirectCallUndef", ""),
+        "indirect_resolution_undef_kind": indirect_resolution.get("indirectCallUndefKind", ""),
         "semantic_mediation_kind": semantic_mediation.get("kind", ""),
         "semantic_mediation_family": semantic_mediation.get("semanticFamily", ""),
         "has_final_history": bool_value(subject.get("hasFinalHistory")),

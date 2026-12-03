@@ -564,7 +564,10 @@
       "if": {
         "properties": {
           "schemaVersion": {
-            "const": 10
+            "enum": [
+              10,
+              11
+            ]
           }
         },
         "required": [
@@ -584,6 +587,49 @@
               "required": [
                 "indirectCallResolution"
               ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "schemaVersion": {
+            "const": 11
+          }
+        },
+        "required": [
+          "schemaVersion"
+        ]
+      },
+      "then": {
+        "properties": {
+          "subjects": {
+            "items": {
+              "properties": {
+                "indirectCallResolution": {
+                  "required": [
+                    "ubKind",
+                    "dispatchCorrelation",
+                    "fixpoint",
+                    "indirectCallUndef",
+                    "indirectCallUndefKind"
+                  ],
+                  "properties": {
+                    "sites": {
+                      "items": {
+                        "required": [
+                          "ubKind",
+                          "dispatchCorrelation",
+                          "undefKind",
+                          "undefMode"
+                        ]
+                      }
+                    }
+                  }
+                }
+              }
             }
           }
         }
@@ -1552,6 +1598,32 @@
           "type": "array",
           "items": {
             "type": "string"
+          }
+        },
+        "targetGuards": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": true,
+            "required": [
+              "name",
+              "guarded",
+              "guards"
+            ],
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "guarded": {
+                "type": "boolean"
+              },
+              "guards": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
           }
         },
         "guarded": {

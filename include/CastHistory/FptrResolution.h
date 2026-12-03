@@ -3186,4 +3186,120 @@ inline void annotateDispatchCorrelation(
     facet.dispatchCorrelation = "single-view";
 }
 
+// ---------------------------------------------------------------------------
+// Backbone seam helpers (06-backbone-contract.md S6/S8)
+// ---------------------------------------------------------------------------
+
+// S6 helper: format the CFG selection guard for `target` at `calleeExpr` using
+// the visitor's expression printer so guard text stays byte-identical.
+// Returns true when `table` matched `target` (setting `guardOut` to nullopt
+// for an unguarded path or to the formatted Guard); returns false when the
+// caller should fall through to AST L0 guard lookup.
+template <typename ExprPrinter>
+inline bool fptrCFGSelectionGuardForTarget(
+    const FptrCFGTable &table, const clang::Expr *calleeExpr,
+    const clang::FunctionDecl *target, std::optional<Guard> &guardOut,
+    ExprPrinter &&printExpr) {
+  if (!target || !calleeExpr)
+    return false;
+  const clang::Expr *cfgKey = fptrStripFunctionValueCasts(calleeExpr);
+  const FptrCFGEntry *cfgEntry = table.lookup(cfgKey ? cfgKey : calleeExpr);
+  if (!cfgEntry)
+    cfgEntry = table.lookup(calleeExpr);
+  if (!cfgEntry)
+    return false;
+  for (const FptrCFGTarget &candidate : cfgEntry->targets) {
+    if (candidate.decl != target)
+      continue;
+    std::vector<std::string> alternatives;
+    bool sawUnguarded = false;
+    bool sawUnknown = false;
+    for (const FptrGuardConjunction &conjunction :
+         candidate.guardAlternatives) {
+      std::string text;
+      for (const FptrGuardEvidence &evidence : conjunction) {
+        // D31.c: a widened `[*]` is a may-guard with unknown condition.
+        // Do not render it as an unconditional path or invent text.
+        if (evidence.unknown) {
+          sawUnknown = true;
+          continue;
+        }
+        const std::string condition = printExpr(evidence.condition);
+        if (condition.empty())
+          continue;
+        const std::string piece =
+            evidence.polarity ? condition : "!(" + condition + ")";
+        text += text.empty() ? "(" + piece + ")" : " && (" + piece + ")";
+      }
+      if (conjunction.empty()) {
+        // A genuinely empty conjunction means this target is reachable
+        // without any guard on that path.
+        sawUnguarded = true;
+      } else if (!text.empty()) {
+        alternatives.push_back(text);
+      }
+    }
+    // An empty conjunction means the target is reachable without any guard.
+    // It absorbs `[*]`: an unconditional path is known, not unknown.
+    if (sawUnguarded) {
+      guardOut = std::nullopt;
+      return true;
+    }
+    if (sawUnknown || candidate.guardUnknown) {
+      guardOut = Guard{"[*]", "unknown"};
+      return true;
+    }
+    if (alternatives.empty()) {
+      guardOut = std::nullopt;
+      return true;
+    }
+    if (alternatives.size() == 1) {
+      guardOut = Guard{alternatives.front(), "if-then"};
+      return true;
+    }
+    std::string joined;
+    for (size_t i = 0; i < alternatives.size(); ++i) {
+      if (i)
+        joined += " || ";
+      joined += "(" + alternatives[i] + ")";
+    }
+    guardOut = Guard{joined, "disj"};
+    return true;
+  }
+  return false;
+}
+
+// S8 helper: a parametric callback formal is "closed" when the function has at
+// least one in-TU direct caller and every caller binds each function-pointer
+// formal to a resolved target (D12 parametricClosure).
+template <typename EdgeRange>
+inline std::optional<bool>
+fptrCallbackFormalsClosed(const clang::FunctionDecl *fd,
+                          const EdgeRange &namedCallEdges) {
+  if (!fd)
+    return std::nullopt;
+  const clang::FunctionDecl *canon = fd->getCanonicalDecl();
+  std::vector<unsigned> fnFormals;
+  for (unsigned i = 0; i < fd->getNumParams(); ++i) {
+    clang::QualType qt = fd->getParamDecl(i)->getType();
+    if (!qt.isNull() && qt.getCanonicalType()->isFunctionPointerType())
+      fnFormals.push_back(i);
+  }
+  bool sawCaller = false;
+  for (const auto &edge : namedCallEdges) {
+    if (!edge.callee || edge.callee->getCanonicalDecl() != canon)
+      continue;
+    sawCaller = true;
+    for (unsigned k : fnFormals) {
+      bool resolved = false;
+      for (const auto &actual : edge.resolvedHigherOrderActuals)
+        resolved = resolved ||
+                   (actual.calleeFunctionParamIndex == k && actual.target);
+      if (!resolved)
+        return false;
+    }
+  }
+  return sawCaller;
+}
+
 } // namespace cast_history

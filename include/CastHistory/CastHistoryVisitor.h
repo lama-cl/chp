@@ -14838,68 +14838,12 @@ public:
     if (!target)
       return std::nullopt;
 
-    // M2a (S6): CFG edge-label evidence.  The solver stores condition Expr*
-    // plus polarity; text is rendered here with the visitor's own printer so
-    // it stays byte-identical with existing guard output.
-    const Expr *cfgKey = stripFunctionValueCasts(calleeExpr);
-    if (!cfgKey)
-      cfgKey = calleeExpr;
-    const FptrCFGEntry *cfgEntry = fptrCFGTableForLookup().lookup(cfgKey);
-    if (!cfgEntry)
-      cfgEntry = fptrCFGTableForLookup().lookup(calleeExpr);
-    if (cfgEntry) {
-      for (const FptrCFGTarget &candidate : cfgEntry->targets) {
-        if (candidate.decl != target)
-          continue;
-        std::vector<std::string> alternatives;
-        bool sawUnguarded = false;
-        bool sawUnknown = false;
-        for (const FptrGuardConjunction &conjunction :
-             candidate.guardAlternatives) {
-          std::string text;
-          for (const FptrGuardEvidence &evidence : conjunction) {
-            // D31.c: a widened `[*]` is a may-guard with unknown condition.
-            // Do not render it as an unconditional path or invent text.
-            if (evidence.unknown) {
-              sawUnknown = true;
-              continue;
-            }
-            const std::string condition = exprToString(evidence.condition);
-            if (condition.empty())
-              continue;
-            const std::string piece = evidence.polarity
-                                          ? condition
-                                          : "!(" + condition + ")";
-            text += text.empty() ? "(" + piece + ")" : " && (" + piece + ")";
-          }
-          if (conjunction.empty()) {
-            // A genuinely empty conjunction means this target is reachable
-            // without any guard on that path.
-            sawUnguarded = true;
-          } else if (!text.empty()) {
-            alternatives.push_back(text);
-          }
-        }
-        // An empty conjunction means the target is reachable without any
-        // guard.  It absorbs `[*]`: an unconditional path is known, not
-        // unknown.  Otherwise a widened guard stays a guarded may-path.
-        if (sawUnguarded)
-          return std::nullopt;
-        if (sawUnknown || candidate.guardUnknown)
-          return Guard{"[*]", "unknown"};
-        if (alternatives.empty())
-          return std::nullopt;
-        if (alternatives.size() == 1)
-          return Guard{alternatives.front(), "if-then"};
-        std::string joined;
-        for (size_t i = 0; i < alternatives.size(); ++i) {
-          if (i)
-            joined += " || ";
-          joined += "(" + alternatives[i] + ")";
-        }
-        return Guard{joined, "disj"};
-      }
-    }
+    // M2a (S6): CFG edge-label evidence rendered via FptrResolution.h helper.
+    std::optional<Guard> cfgGuard;
+    if (fptrCFGSelectionGuardForTarget(
+            fptrCFGTableForLookup(), calleeExpr, target, cfgGuard,
+            [this](const Expr *e) { return exprToString(e); }))
+      return cfgGuard;
 
     if (auto fieldGuard =
             functionPointerFieldSelectionGuardForTarget(calleeExpr, target))
@@ -21475,7 +21419,8 @@ public:
     // fptr seam S8 (06-backbone-contract.md): reporting-only facet.
     IndirectCallResolutionFacet resolution =
         buildIndirectCallResolutionFacet(
-            uses, metrics.numHORefs > 0, fptrCallbackFormalsClosed(fd), fd,
+            uses, metrics.numHORefs > 0,
+            fptrCallbackFormalsClosed(fd, namedCallEdges), fd,
             fptrCFGTableForLookup().terminationReason(fd),
             fptrCFGTableForLookup().callElementMap());
     annotateDispatchCorrelation(resolution, uses, fd,
@@ -21485,34 +21430,6 @@ public:
     if (entity.kind == EntityKey::Kind::FieldEntity)
       subject["fieldStorage"] = paperFieldStorageJson(entity);
     return subject;
-  }
-
-  // fptr seam S8 helper: a parametric callback formal is "closed" when the
-  // function has at least one in-TU direct caller and every caller binds each
-  // function-pointer formal to a resolved target (D12 parametricClosure).
-  std::optional<bool> fptrCallbackFormalsClosed(const FunctionDecl *fd) const {
-    if (!fd)
-      return std::nullopt;
-    const FunctionDecl *canon = fd->getCanonicalDecl();
-    std::vector<unsigned> fnFormals;
-    for (unsigned i = 0; i < fd->getNumParams(); ++i)
-      if (isFunctionPointerType(fd->getParamDecl(i)->getType()))
-        fnFormals.push_back(i);
-    bool sawCaller = false;
-    for (const NamedCallEdge &edge : namedCallEdges) {
-      if (!edge.callee || edge.callee->getCanonicalDecl() != canon)
-        continue;
-      sawCaller = true;
-      for (unsigned k : fnFormals) {
-        bool resolved = false;
-        for (const auto &actual : edge.resolvedHigherOrderActuals)
-          resolved = resolved ||
-                     (actual.calleeFunctionParamIndex == k && actual.target);
-        if (!resolved)
-          return false;
-      }
-    }
-    return sawCaller;
   }
 
   json::Array emitPaperSubjectFactsJson() const {
