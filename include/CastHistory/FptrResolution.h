@@ -102,11 +102,20 @@ inline int fptrLayerRank(const std::string &layer) {
   return 0; // "-"
 }
 
+// D8: per-target call-site guard evidence (deterministic sorted order by name).
+struct IndirectCallTargetGuard {
+  std::string name;
+  bool guarded = false;
+  bool sawUnguarded = false;
+  std::set<std::string> guards;
+};
+
 struct IndirectCallSiteFacet {
   std::string callee;
   IndirectResolutionState state = IndirectResolutionState::Unresolved;
   std::string layer = "-";
   std::set<std::string> targets; // ordered by name: deterministic (D21)
+  std::map<std::string, IndirectCallTargetGuard> targetGuards; // D8
   bool guarded = false;
   IndirectHistoryComposition composition = IndirectHistoryComposition::None;
   std::optional<bool> parametricClosed; // set iff state == Parametric
@@ -205,6 +214,108 @@ inline std::string calleeTextFromDetail(const std::string &detail) {
 // with the type of the function reached through the cast chain.  Labels are
 // keyed by call-site span, not by target name, so one incompatible site does
 // not label every site that reaches the same function (review item 6).
+inline int fptrUbKindRank(const std::string &kind) {
+  if (kind == "signature-incompatible")
+    return 2;
+  if (kind == "param-type-incompatible")
+    return 1;
+  return 0;
+}
+
+inline std::string classifyFnTypeCast(clang::ASTContext &context,
+                                      const clang::FunctionDecl *target,
+                                      clang::QualType viaType,
+                                      const clang::CallExpr *call) {
+  if (!target || viaType.isNull())
+    return "none";
+  const auto *targetFnTy = target->getType()->getAs<clang::FunctionType>();
+  const auto *viaFnTy =
+      viaType->getPointeeType()->getAs<clang::FunctionType>();
+  if (!targetFnTy || !viaFnTy)
+    return "signature-incompatible";
+  if (!context.hasSameUnqualifiedType(targetFnTy->getReturnType(),
+                                      viaFnTy->getReturnType()))
+    return "signature-incompatible";
+
+  auto compareTypes = [&context](clang::QualType a, clang::QualType b,
+                                 bool &paramOnly) -> bool {
+    if (context.hasSameUnqualifiedType(a, b))
+      return true;
+    if (a->isPointerType() && b->isPointerType()) {
+      paramOnly = true;
+      return true;
+    }
+    return false;
+  };
+
+  const auto *targetProto =
+      llvm::dyn_cast<clang::FunctionProtoType>(targetFnTy);
+  const auto *viaProto = llvm::dyn_cast<clang::FunctionProtoType>(viaFnTy);
+
+  if (targetProto && viaProto) {
+    if (targetProto->getNumParams() != viaProto->getNumParams() ||
+        targetProto->isVariadic() != viaProto->isVariadic())
+      return "signature-incompatible";
+    bool paramOnly = false;
+    for (unsigned i = 0; i < targetProto->getNumParams(); ++i) {
+      if (!compareTypes(targetProto->getParamType(i),
+                        viaProto->getParamType(i), paramOnly))
+        return "signature-incompatible";
+    }
+    return paramOnly ? "param-type-incompatible" : "none";
+  }
+
+  // F66 (C17 6.5.2.2p6): call through an unprototyped function-pointer type
+  // (`int (*fp)()`).  Calling a variadic prototype without a prototype in
+  // scope is UB; otherwise compare the default-promoted call arguments against
+  // the target's parameter types.
+  if (targetProto && !viaProto) {
+    if (targetProto->isVariadic() || !call ||
+        call->getNumArgs() != targetProto->getNumParams())
+      return "signature-incompatible";
+    bool paramOnly = false;
+    for (unsigned i = 0; i < targetProto->getNumParams(); ++i) {
+      const clang::Expr *arg = call->getArg(i);
+      if (!arg)
+        return "signature-incompatible";
+      if (!compareTypes(targetProto->getParamType(i), arg->getType(),
+                        paramOnly))
+        return "signature-incompatible";
+    }
+    return paramOnly ? "param-type-incompatible" : "none";
+  }
+
+  // K&R unprototyped target (`int f(a) int a; {}` or `int f() {}`).
+  const clang::FunctionDecl *def = target->getDefinition();
+  const clang::FunctionDecl *paramSource = def ? def : target;
+  const unsigned targetArity = paramSource->param_size();
+  if (!def && targetArity == 0 && !target->hasPrototype())
+    return "none";
+  if (viaProto) {
+    if (viaProto->isVariadic() || viaProto->getNumParams() != targetArity)
+      return "signature-incompatible";
+    bool paramOnly = false;
+    for (unsigned i = 0; i < targetArity; ++i) {
+      if (!compareTypes(paramSource->getParamDecl(i)->getType(),
+                        viaProto->getParamType(i), paramOnly))
+        return "signature-incompatible";
+    }
+    return paramOnly ? "param-type-incompatible" : "none";
+  }
+  if (!call || call->getNumArgs() != targetArity)
+    return "signature-incompatible";
+  bool paramOnly = false;
+  for (unsigned i = 0; i < targetArity; ++i) {
+    const clang::Expr *arg = call->getArg(i);
+    if (!arg)
+      return "signature-incompatible";
+    if (!compareTypes(paramSource->getParamDecl(i)->getType(), arg->getType(),
+                      paramOnly))
+      return "signature-incompatible";
+  }
+  return paramOnly ? "param-type-incompatible" : "none";
+}
+
 inline std::map<std::tuple<std::string, unsigned, unsigned>, std::string>
 fnTypeCastUbKinds(const clang::FunctionDecl *subject) {
   using SpanKey = std::tuple<std::string, unsigned, unsigned>;
@@ -268,53 +379,30 @@ fnTypeCastUbKinds(const clang::FunctionDecl *subject) {
     return nullptr;
   };
 
-  auto classify = [&context](const clang::FunctionDecl *target,
-                             clang::QualType viaType) {
-    const auto *targetFn =
-        target->getType()->getAs<clang::FunctionProtoType>();
-    const auto *viaFn =
-        viaType->getPointeeType()->getAs<clang::FunctionProtoType>();
-    if (!targetFn || !viaFn)
-      return std::string("signature-incompatible");
-    if (targetFn->getNumParams() != viaFn->getNumParams() ||
-        targetFn->isVariadic() != viaFn->isVariadic() ||
-        !context.hasSameType(targetFn->getReturnType(), viaFn->getReturnType()))
-      return std::string("signature-incompatible");
-    bool paramOnly = false;
-    for (unsigned i = 0; i < targetFn->getNumParams(); ++i) {
-      const clang::QualType a = targetFn->getParamType(i);
-      const clang::QualType b = viaFn->getParamType(i);
-      if (context.hasSameType(a, b))
-        continue;
-      if (a->isPointerType() && b->isPointerType())
-        paramOnly = true;
-      else
-        return std::string("signature-incompatible");
-    }
-    return paramOnly ? std::string("param-type-incompatible")
-                     : std::string("none");
-  };
-
   clang::SourceManager &sm = context.getSourceManager();
   std::function<void(const clang::Stmt *)> walk = [&](const clang::Stmt *stmt) {
     if (!stmt)
       return;
     if (const auto *call = llvm::dyn_cast<clang::CallExpr>(stmt)) {
-      if (const clang::FunctionDecl *target =
-              resolveTarget(call->getCallee(), 0)) {
-        clang::QualType via = call->getCallee()->IgnoreParenImpCasts()->getType();
-        if (via->isFunctionType())
-          via = context.getPointerType(via);
-        if (via->isFunctionPointerType()) {
-          const std::string kind = classify(target, via);
-          const clang::PresumedLoc loc =
-              sm.getPresumedLoc(sm.getSpellingLoc(call->getExprLoc()));
-          if (kind != "none" && loc.isValid()) {
-            const SpanKey key{loc.getFilename() ? loc.getFilename() : "",
-                              loc.getLine(), loc.getColumn()};
-            std::string &prev = out[key];
-            if (prev.empty() || prev == "param-type-incompatible")
-              prev = kind;
+      if (!call->getDirectCallee()) {
+        if (const clang::FunctionDecl *target =
+                resolveTarget(call->getCallee(), 0)) {
+          clang::QualType via =
+              call->getCallee()->IgnoreParenImpCasts()->getType();
+          if (via->isFunctionType())
+            via = context.getPointerType(via);
+          if (via->isFunctionPointerType()) {
+            const std::string kind =
+                classifyFnTypeCast(context, target, via, call);
+            const clang::PresumedLoc loc =
+                sm.getPresumedLoc(sm.getSpellingLoc(call->getExprLoc()));
+            if (kind != "none" && loc.isValid()) {
+              const SpanKey key{loc.getFilename() ? loc.getFilename() : "",
+                                loc.getLine(), loc.getColumn()};
+              std::string &prev = out[key];
+              if (fptrUbKindRank(kind) > fptrUbKindRank(prev))
+                prev = kind;
+            }
           }
         }
       }
@@ -366,10 +454,35 @@ inline IndirectCallResolutionFacet buildIndirectCallResolutionFacet(
     if (it == bySpan.end())
       continue;
     const std::string name = targetName(u.provenance);
-    if (!name.empty())
+    if (!name.empty()) {
       it->second.targets.insert(name);
+      IndirectCallTargetGuard &tg = it->second.targetGuards[name];
+      tg.name = name;
+      // D8: per-target call-site guard metadata.  Prefer the route guard
+      // attached to the call transfer (`u.guard`); an unguarded route absorbs
+      // any guarded witness for the same target.
+      if (u.guard) {
+        const std::string text = detail_metrics::trim(u.guard->text);
+        if (!text.empty() && text != "always" && text != "<always>") {
+          tg.guarded = true;
+          tg.guards.insert(text);
+        } else {
+          tg.sawUnguarded = true;
+        }
+      } else {
+        tg.sawUnguarded = true;
+      }
+    }
     if (callbackGuardLooksNontrivial(u))
       it->second.guarded = true;
+  }
+  for (auto &entry : bySpan) {
+    for (auto &kv : entry.second.targetGuards) {
+      if (kv.second.sawUnguarded) {
+        kv.second.guarded = false;
+        kv.second.guards.clear();
+      }
+    }
   }
 
   for (auto &entry : bySpan) {
@@ -476,14 +589,29 @@ indirectCallResolutionJson(const IndirectCallResolutionFacet &facet) {
   llvm::json::Array sites;
   for (const IndirectCallSiteFacet &site : facet.sites) {
     llvm::json::Array targets;
-    for (const std::string &t : site.targets)
+    llvm::json::Array targetGuards;
+    for (const std::string &t : site.targets) {
       targets.push_back(t);
+      llvm::json::Array guardsJson;
+      bool targetGuarded = false;
+      auto tgIt = site.targetGuards.find(t);
+      if (tgIt != site.targetGuards.end()) {
+        targetGuarded = tgIt->second.guarded;
+        for (const std::string &g : tgIt->second.guards)
+          guardsJson.push_back(g);
+      }
+      targetGuards.push_back(llvm::json::Object{
+          {"name", t},
+          {"guarded", targetGuarded},
+          {"guards", std::move(guardsJson)}});
+    }
     sites.push_back(llvm::json::Object{
         {"callee", site.callee},
         {"slot", nullptr},
         {"state", indirectResolutionStateName(site.state)},
         {"layer", site.layer},
         {"targets", std::move(targets)},
+        {"targetGuards", std::move(targetGuards)},
         {"guarded", site.guarded},
         {"indirectHistoryComposition",
          indirectHistoryCompositionName(site.composition)},
@@ -606,6 +734,9 @@ struct FptrCFGTarget {
   // Guard growth past the cap widens to `[*]` (may, guard unknown) instead of
   // dropping an alternative.  It is not the absorbing unconditional `[]`.
   bool guardUnknown = false;
+  // C2: Slot elements refined by a non-null check (`if (g)`, `g != NULL`,
+  // `if (!g) return;`) suppress re-injecting `slotHasNull` at recordCall.
+  bool nonNullRefined = false;
 };
 
 struct FptrCFGEntry {
@@ -843,6 +974,10 @@ private:
                                       CarrierSet &out) {
     if (!expr)
       return;
+    if (const auto *ove = llvm::dyn_cast<clang::OpaqueValueExpr>(expr)) {
+      collectCarriersFromExpr(ove->getSourceExpr(), out);
+      return;
+    }
     if (const clang::ValueDecl *vd = carrierDeclFromExpr(expr))
       out.insert(vd);
     for (const clang::Stmt *child : expr->children())
@@ -1237,11 +1372,10 @@ private:
       }
     }
 
-    if (sawAbsorbed)
-      return llvm::SmallVector<FptrGuardConjunction, 4>{absorbedConjunction()};
-    if (sawUnguarded && !work.empty())
-      return llvm::SmallVector<FptrGuardConjunction, 4>{absorbedConjunction()};
-    if (work.empty())
+    // D1/D4: unguarded `[]` is the lattice top (reachable on all paths) and is
+    // idempotent under `[] v X -> []` at loop heads while remaining labelable
+    // by later edges inside a loop body or after a complement join.
+    if (sawAbsorbed || sawUnguarded || work.empty())
       return llvm::SmallVector<FptrGuardConjunction, 4>{
           FptrGuardConjunction()};
 
@@ -1372,6 +1506,14 @@ private:
         existing->viaBackEdge = true;
         changed = true;
       }
+      // C2: a Slot stays non-null refined only when every merged path proved
+      // it non-null; monotone (true -> false at most once per slot per block).
+      const bool mergedNonNull =
+          existing->nonNullRefined && candidate.nonNullRefined;
+      if (existing->nonNullRefined != mergedNonNull) {
+        existing->nonNullRefined = mergedNonNull;
+        changed = true;
+      }
     }
     return changed;
   }
@@ -1392,16 +1534,24 @@ private:
     return changed;
   }
 
-  // The condition key targetsOf uses for a (possibly cast) ternary value.
-  static const clang::Expr *ternaryConditionOf(const clang::Expr *expr) {
+  // Collect all ternary condition keys reachable through a (possibly cast or
+  // nested) conditional expression.
+  static void collectTernaryConditions(
+      const clang::Expr *expr,
+      llvm::SmallVectorImpl<const clang::Expr *> &out) {
     const clang::Expr *e = expr ? fptrStripFunctionValueCasts(expr) : nullptr;
-    const clang::Expr *cond = nullptr;
-    if (const auto *co = llvm::dyn_cast_or_null<clang::ConditionalOperator>(e))
-      cond = co->getCond();
-    else if (const auto *bco =
-                 llvm::dyn_cast_or_null<clang::BinaryConditionalOperator>(e))
-      cond = bco->getCond();
-    return cond ? cond->IgnoreParenImpCasts() : nullptr;
+    if (const auto *co = llvm::dyn_cast_or_null<clang::ConditionalOperator>(e)) {
+      if (co->getCond())
+        out.push_back(co->getCond()->IgnoreParenImpCasts());
+      collectTernaryConditions(co->getTrueExpr(), out);
+      collectTernaryConditions(co->getFalseExpr(), out);
+    } else if (const auto *bco =
+                   llvm::dyn_cast_or_null<clang::BinaryConditionalOperator>(e)) {
+      if (bco->getCond())
+        out.push_back(bco->getCond()->IgnoreParenImpCasts());
+      collectTernaryConditions(bco->getCommon(), out);
+      collectTernaryConditions(bco->getFalseExpr(), out);
+    }
   }
 
   static const clang::Expr *peelCallable(const clang::Expr *expr) {
@@ -1423,32 +1573,6 @@ private:
                     llvm::isa<clang::ArraySubscriptExpr>(base));
   }
 
-  static llvm::SmallVector<FptrGuardConjunction, 4>
-  guardsForPolarity(llvm::SmallVector<FptrGuardConjunction, 4> conjunctions,
-                    const clang::Expr *condition, bool polarity) {
-    llvm::SmallVector<FptrGuardConjunction, 4> out;
-    if (!condition)
-      return conjunctions;
-    for (const FptrGuardConjunction &conjunction : conjunctions) {
-      if (llvm::any_of(conjunction, [&](const FptrGuardEvidence &evidence) {
-            return evidence.condition == condition &&
-                   evidence.polarity == polarity;
-          }))
-        addUniqueConjunction(out, conjunction);
-    }
-    if (!out.empty())
-      return out;
-    // D31: a complement merge can collapse [g] v [!(g)] to an absorbed []
-    // before a ternary arm split re-reads the condition.  The arm is still
-    // selected by this condition, so rebuild the arm guard instead of
-    // inheriting the merged/unguarded alternative.
-    if (llvm::any_of(conjunctions, [](const FptrGuardConjunction &conjunction) {
-          return conjunction.empty() || isAbsorbedConjunction(conjunction);
-        }))
-      return {FptrGuardConjunction{FptrGuardEvidence{condition, polarity}}};
-    return conjunctions;
-  }
-
   static FptrCFGTarget makeElement(
       FptrElementKind kind, llvm::StringRef name, llvm::StringRef reason,
       const llvm::SmallVector<FptrGuardConjunction, 4> &guards) {
@@ -1466,12 +1590,11 @@ private:
     return makeElement(FptrElementKind::Top, reason, reason, guards);
   }
 
-  // D7: conjoin a copied carrier's guard with the path condition at the copy
-  // site.  Each arm of the cross product is one call-site condition; the
-  // empty conjunction is the identity, and the absorbed sentinel normalizes
-  // to it because "reachable on any path" carries no condition to keep.  An
-  // alternative naming both polarities of one condition is unsatisfiable and
-  // is dropped instead of widened.
+  // D7 / C1 / D2 / D3: conjoin two guard lists (cross product, canonicalize,
+  // dedupe, widen to [*] past maxGuardAlternatives).  The empty conjunction is
+  // the identity and absorbed normalizes to it.  When dropContradictions is
+  // true (same-point composition, non-back-edge), an alternative naming both
+  // polarities of one condition is unsatisfiable and dropped.
   static bool isContradictoryConjunction(const FptrGuardConjunction &c) {
     for (size_t i = 0; i < c.size(); ++i) {
       if (c[i].absorbed || c[i].unknown)
@@ -1489,7 +1612,8 @@ private:
 
   llvm::SmallVector<FptrGuardConjunction, 4>
   conjoinGuardLists(const llvm::SmallVector<FptrGuardConjunction, 4> &a,
-                    const llvm::SmallVector<FptrGuardConjunction, 4> &b) {
+                    const llvm::SmallVector<FptrGuardConjunction, 4> &b,
+                    bool dropContradictions = true) {
     if (a.empty())
       return b;
     if (b.empty())
@@ -1512,7 +1636,7 @@ private:
         if (!isAbsorbedConjunction(rightRaw))
           merged.append(rightRaw.begin(), rightRaw.end());
         canonicalize(merged);
-        if (isContradictoryConjunction(merged))
+        if (dropContradictions && isContradictoryConjunction(merged))
           continue;
         addUniqueConjunction(out, std::move(merged));
       }
@@ -1528,7 +1652,7 @@ private:
 
   llvm::SmallVector<FptrCFGTarget, 4>
   targetsOf(const clang::Expr *expr, FptrPathState &state,
-            bool copySite = false) {
+            bool copySite = false, bool *targetOverflowOut = nullptr) {
     llvm::SmallVector<FptrCFGTarget, 4> out;
     if (isNullConstant(expr)) {
       out.push_back(
@@ -1555,37 +1679,56 @@ private:
       return out;
     }
 
-    // M2b: a ternary assignment has two arm expressions but one DeclStmt in
-    // the joined CFG block.  Split the merged path guards by the arm label so
-    // each target keeps only its own condition.
+    // B2/B7 (C1, D2, D3, D5): compose ternary arm guards structurally as
+    // armElementGuards ∧ {cond, polarity} ∧ preTernaryPathGuards, preserving
+    // nested ternary and copied-carrier guards and merging matching targets.
+    auto applyTernaryArm = [&](llvm::SmallVector<FptrCFGTarget, 4> arms,
+                               const clang::Expr *cond, bool polarity) {
+      llvm::SmallVector<FptrGuardConjunction, 4> armGuard;
+      if (cond)
+        armGuard.push_back(
+            FptrGuardConjunction{FptrGuardEvidence{cond, polarity}});
+      llvm::SmallVector<FptrGuardConjunction, 4> combinedArm =
+          armGuard.empty() ? state.pathGuards
+                           : conjoinGuardLists(state.pathGuards, armGuard);
+      if (combinedArm.empty())
+        return;
+      bool localOverflow = false;
+      bool &overflowRef =
+          targetOverflowOut ? *targetOverflowOut : localOverflow;
+      for (FptrCFGTarget &target : arms) {
+        if (target.guardAlternatives.empty())
+          target.guardAlternatives = combinedArm;
+        else
+          target.guardAlternatives = conjoinGuardLists(
+              target.guardAlternatives, combinedArm, !target.viaBackEdge);
+        if (target.guardAlternatives.empty())
+          continue;
+        llvm::SmallVector<FptrCFGTarget, 4> single;
+        single.push_back(std::move(target));
+        mergeTargets(out, single, maxTargets, overflowRef);
+      }
+    };
     if (const auto *co = llvm::dyn_cast<clang::ConditionalOperator>(e)) {
       const clang::Expr *cond =
           co->getCond() ? co->getCond()->IgnoreParenImpCasts() : nullptr;
-      auto arms = targetsOf(co->getTrueExpr(), state, copySite);
-      for (FptrCFGTarget &target : arms)
-        target.guardAlternatives =
-            guardsForPolarity(state.pathGuards, cond, true);
-      out.append(arms.begin(), arms.end());
-      arms = targetsOf(co->getFalseExpr(), state, copySite);
-      for (FptrCFGTarget &target : arms)
-        target.guardAlternatives =
-            guardsForPolarity(state.pathGuards, cond, false);
-      out.append(arms.begin(), arms.end());
+      applyTernaryArm(
+          targetsOf(co->getTrueExpr(), state, copySite, targetOverflowOut),
+          cond, true);
+      applyTernaryArm(
+          targetsOf(co->getFalseExpr(), state, copySite, targetOverflowOut),
+          cond, false);
       return out;
     }
     if (const auto *co = llvm::dyn_cast<clang::BinaryConditionalOperator>(e)) {
       const clang::Expr *cond =
           co->getCond() ? co->getCond()->IgnoreParenImpCasts() : nullptr;
-      auto arms = targetsOf(co->getCommon(), state, copySite);
-      for (FptrCFGTarget &target : arms)
-        target.guardAlternatives =
-            guardsForPolarity(state.pathGuards, cond, true);
-      out.append(arms.begin(), arms.end());
-      arms = targetsOf(co->getFalseExpr(), state, copySite);
-      for (FptrCFGTarget &target : arms)
-        target.guardAlternatives =
-            guardsForPolarity(state.pathGuards, cond, false);
-      out.append(arms.begin(), arms.end());
+      applyTernaryArm(
+          targetsOf(co->getCommon(), state, copySite, targetOverflowOut), cond,
+          true);
+      applyTernaryArm(
+          targetsOf(co->getFalseExpr(), state, copySite, targetOverflowOut),
+          cond, false);
       return out;
     }
 
@@ -1632,10 +1775,14 @@ private:
         // The source carrier may be defined outside this control region, so
         // applyEdge never relabelled it (D7).  The copy inherits the value
         // under the copy-site path condition.
-        llvm::SmallVector<FptrCFGTarget, 4> copied = it->second;
-        for (FptrCFGTarget &target : copied)
-          target.guardAlternatives =
-              conjoinGuardLists(target.guardAlternatives, state.pathGuards);
+        llvm::SmallVector<FptrCFGTarget, 4> copied;
+        for (const FptrCFGTarget &srcTarget : it->second) {
+          FptrCFGTarget target = srcTarget;
+          target.guardAlternatives = conjoinGuardLists(
+              target.guardAlternatives, state.pathGuards, !target.viaBackEdge);
+          if (!target.guardAlternatives.empty())
+            copied.push_back(std::move(target));
+        }
         return copied;
       }
     }
@@ -1643,15 +1790,64 @@ private:
     return out;
   }
 
-  static void applyEdge(FptrPathState &state,
-                        const std::optional<FptrGuardEvidence> &evidence,
-                        const CarrierSet &relevant,
-                        bool pathGuardOnly = false) {
+  static const clang::Expr *unwrapConditionExpr(const clang::Expr *expr) {
+    while (expr) {
+      expr = expr->IgnoreParenImpCasts();
+      if (const auto *ove = llvm::dyn_cast<clang::OpaqueValueExpr>(expr)) {
+        expr = ove->getSourceExpr();
+        continue;
+      }
+      break;
+    }
+    return expr;
+  }
+
+  // B4 (C2/C13): recognize `cb`, `!cb`, `cb != NULL/0`, and `cb == NULL/0`
+  // (with either operand order and arbitrary outer `!` negations).  Returns
+  // `{canonicalCarrier, isNonNull}` for this edge.
+  std::optional<std::pair<const clang::ValueDecl *, bool>>
+  extractNullTest(const clang::Expr *cond, bool edgePolarity) const {
+    const clang::Expr *e = unwrapConditionExpr(cond);
+    bool isNonNull = edgePolarity;
+    while (const auto *uo = llvm::dyn_cast_or_null<clang::UnaryOperator>(e)) {
+      if (uo->getOpcode() != clang::UO_LNot)
+        break;
+      isNonNull = !isNonNull;
+      e = unwrapConditionExpr(uo->getSubExpr());
+    }
+    if (!e)
+      return std::nullopt;
+    if (const clang::ValueDecl *vd = carrierDeclFromExpr(e))
+      return std::make_pair(vd, isNonNull);
+    if (const auto *bo = llvm::dyn_cast<clang::BinaryOperator>(e)) {
+      if (bo->getOpcode() == clang::BO_NE || bo->getOpcode() == clang::BO_EQ) {
+        const clang::Expr *lhs = bo->getLHS();
+        const clang::Expr *rhs = bo->getRHS();
+        const clang::ValueDecl *vd = nullptr;
+        if (isNullConstant(rhs))
+          vd = carrierDeclFromExpr(unwrapConditionExpr(lhs));
+        else if (isNullConstant(lhs))
+          vd = carrierDeclFromExpr(unwrapConditionExpr(rhs));
+        if (vd) {
+          // `cb != 0` true => non-null; `cb == 0` true => null.
+          if (bo->getOpcode() == clang::BO_EQ)
+            isNonNull = !isNonNull;
+          return std::make_pair(vd, isNonNull);
+        }
+      }
+    }
+    return std::nullopt;
+  }
+
+  void applyEdge(FptrPathState &state,
+                 const std::optional<FptrGuardEvidence> &evidence,
+                 const CarrierSet &relevant,
+                 bool pathGuardOnly = false) const {
     if (!evidence)
       return;
     if (relevant.empty()) {
-      // r2 review F9: a ternary used directly as a callee has no carrier, but
-      // its arms still need the edge label on the path guard.
+      // r2 review F9 / D5: a ternary used directly as a callee has no carrier,
+      // but its arms and enclosing ifs still need the edge label on pathGuards.
       if (pathGuardOnly)
         state.pathGuards = withEvidence(std::move(state.pathGuards), *evidence);
       return;
@@ -1664,73 +1860,113 @@ private:
         target.guardAlternatives =
             withEvidence(std::move(target.guardAlternatives), *evidence);
     }
-    // D31(a): `if (cb)` removes null on the true edge and leaves only null on
-    // the false edge.  It deliberately does not refine undef: testing an
-    // indeterminate value is itself UB.
-    const clang::Expr *testExpr =
-        evidence->condition ? evidence->condition->IgnoreParenImpCasts()
-                            : nullptr;
-    const auto *tested = llvm::dyn_cast_or_null<clang::DeclRefExpr>(testExpr);
-    const clang::ValueDecl *testedCarrier =
-        tested ? canonicalCarrier(llvm::dyn_cast<clang::ValueDecl>(tested->getDecl()))
-               : nullptr;
-    if (testedCarrier && relevant.count(testedCarrier)) {
-      auto it = state.values.find(testedCarrier);
-      if (it != state.values.end()) {
-        if (evidence->polarity) {
-          it->second.erase(
-              llvm::remove_if(it->second,
-                              [](const FptrCFGTarget &target) {
-                                return target.kind == FptrElementKind::Null;
-                              }),
-              it->second.end());
-        } else if (llvm::any_of(it->second, [](const FptrCFGTarget &target) {
-                     return target.kind == FptrElementKind::Null;
-                   })) {
-          it->second.erase(
-              llvm::remove_if(it->second,
-                              [](const FptrCFGTarget &target) {
-                                return target.kind != FptrElementKind::Null &&
-                                       target.kind != FptrElementKind::Undef;
-                              }),
-              it->second.end());
+
+    // D31(a) / B4 (C2, C13): null-test refinement on `cb`, `!cb`,
+    // `cb != NULL/0`, `cb == NULL/0`.  True (non-null) removes Null and marks
+    // Slot elements nonNullRefined; false (null) keeps only Null/Undef and
+    // synthesizes Null for Param/Slot/Top carriers.  Never refines Undef.
+    if (auto nullTest = extractNullTest(evidence->condition,
+                                        evidence->polarity)) {
+      const clang::ValueDecl *testedCarrier = nullTest->first;
+      const bool isNonNull = nullTest->second;
+      if (testedCarrier && relevant.count(testedCarrier)) {
+        auto it = state.values.find(testedCarrier);
+        if (it != state.values.end()) {
+          if (isNonNull) {
+            it->second.erase(
+                llvm::remove_if(it->second,
+                                [](const FptrCFGTarget &target) {
+                                  return target.kind == FptrElementKind::Null;
+                                }),
+                it->second.end());
+            for (FptrCFGTarget &target : it->second)
+              if (target.kind == FptrElementKind::Slot)
+                target.nonNullRefined = true;
+          } else {
+            const bool hasNull = llvm::any_of(
+                it->second, [](const FptrCFGTarget &target) {
+                  return target.kind == FptrElementKind::Null;
+                });
+            const bool hasSymbolicOrTop = llvm::any_of(
+                it->second, [](const FptrCFGTarget &target) {
+                  return target.kind == FptrElementKind::Param ||
+                         target.kind == FptrElementKind::Slot ||
+                         target.kind == FptrElementKind::Top;
+                });
+            if (hasNull || hasSymbolicOrTop) {
+              it->second.erase(
+                  llvm::remove_if(it->second,
+                                  [](const FptrCFGTarget &target) {
+                                    return target.kind != FptrElementKind::Null &&
+                                           target.kind != FptrElementKind::Undef;
+                                  }),
+                  it->second.end());
+              if (!hasNull)
+                it->second.push_back(makeElement(FptrElementKind::Null, "null",
+                                                 "", state.pathGuards));
+            }
+          }
         }
       }
     }
 
-    // F29: equality refinement on the true edge of `cb == f` (or `f == cb`).
-    // The false edge never narrows.  Guards stay Expr* + polarity; no text is
-    // rendered here.
-    if (!evidence->polarity)
+    // F29 / B6: equality refinement on `cb == f` / `f == cb` (true edge) or
+    // `cb != f` (false edge), accepting `&f`, canonicalizing the carrier, and
+    // preserving any incoming Undef element.
+    const clang::Expr *eqExpr = unwrapConditionExpr(evidence->condition);
+    bool eqPolarity = evidence->polarity;
+    while (const auto *uo =
+               llvm::dyn_cast_or_null<clang::UnaryOperator>(eqExpr)) {
+      if (uo->getOpcode() != clang::UO_LNot)
+        break;
+      eqPolarity = !eqPolarity;
+      eqExpr = unwrapConditionExpr(uo->getSubExpr());
+    }
+    const auto *bo = llvm::dyn_cast_or_null<clang::BinaryOperator>(eqExpr);
+    if (!bo)
       return;
-    const auto *bo = llvm::dyn_cast_or_null<clang::BinaryOperator>(
-        evidence->condition);
-    if (!bo || bo->getOpcode() != clang::BO_EQ)
+    const bool narrowsToFunction =
+        (bo->getOpcode() == clang::BO_EQ && eqPolarity) ||
+        (bo->getOpcode() == clang::BO_NE && !eqPolarity);
+    if (!narrowsToFunction)
       return;
     const clang::Expr *lhs = bo->getLHS()->IgnoreParenImpCasts();
     const clang::Expr *rhs = bo->getRHS()->IgnoreParenImpCasts();
     auto functionSide = [](const clang::Expr *e) -> const clang::FunctionDecl * {
+      e = fptrStripFunctionValueCasts(e);
+      if (!e)
+        return nullptr;
+      if (const auto *uo = llvm::dyn_cast<clang::UnaryOperator>(e)) {
+        if (uo->getOpcode() == clang::UO_AddrOf)
+          e = uo->getSubExpr()->IgnoreParenImpCasts();
+      }
       const auto *dre = llvm::dyn_cast_or_null<clang::DeclRefExpr>(e);
       return dre ? llvm::dyn_cast<clang::FunctionDecl>(dre->getDecl())
                  : nullptr;
     };
-    auto carrierSide = [](const clang::Expr *e) -> const clang::ValueDecl * {
-      const auto *dre = llvm::dyn_cast_or_null<clang::DeclRefExpr>(e);
-      return dre ? llvm::dyn_cast<clang::ValueDecl>(dre->getDecl()) : nullptr;
-    };
     const clang::FunctionDecl *fn = functionSide(lhs);
-    const clang::ValueDecl *carrier = carrierSide(rhs);
+    const clang::ValueDecl *carrier = carrierDeclFromExpr(rhs);
     if (!fn) {
       fn = functionSide(rhs);
-      carrier = carrierSide(lhs);
+      carrier = carrierDeclFromExpr(lhs);
     }
     if (!fn || !carrier)
       return;
+    carrier = canonicalCarrier(carrier);
+    llvm::SmallVector<FptrCFGTarget, 4> preservedUndef;
+    auto curIt = state.values.find(carrier);
+    if (curIt != state.values.end()) {
+      for (const FptrCFGTarget &existing : curIt->second)
+        if (existing.kind == FptrElementKind::Undef)
+          preservedUndef.push_back(existing);
+    }
     FptrCFGTarget narrowed;
     narrowed.decl = fn;
     narrowed.qualifiedName = qualifiedNameOf(fn);
     narrowed.guardAlternatives = state.pathGuards;
     state.values[carrier].clear();
+    for (FptrCFGTarget &u : preservedUndef)
+      state.values[carrier].push_back(std::move(u));
     state.values[carrier].push_back(std::move(narrowed));
   }
 
@@ -2196,12 +2432,15 @@ private:
                                   const clang::ValueDecl *vd) {
       if (!rhs || !vd)
         return;
-      // r2 review F9: strip function-value casts like targetsOf does, and
-      // accept the GNU `c ?: g` form.
-      if (const clang::Expr *cond = ternaryConditionOf(rhs))
+      // r2 review F9 / D3: collect every nested ternary condition (stripping
+      // function-value casts and accepting GNU `c ?: g`).
+      llvm::SmallVector<const clang::Expr *, 4> conds;
+      collectTernaryConditions(rhs, conds);
+      for (const clang::Expr *cond : conds)
         ternaryCarriers[cond].insert(vd);
     };
     llvm::DenseSet<const clang::Expr *> ternaryCalleeConditions;
+    llvm::DenseSet<const clang::CFGBlock *> ternaryCalleeBlocks;
     for (clang::CFGBlock *block : *cfg) {
       for (const clang::CFGElement &element : *block) {
         auto stmtElement = element.getAs<clang::CFGStmt>();
@@ -2225,17 +2464,25 @@ private:
               noteTernaryCarrier(bo->getRHS(), vd);
             }
         if (const auto *call = llvm::dyn_cast<clang::CallExpr>(stmt))
-          if (!call->getDirectCallee())
-            if (const clang::Expr *cond =
-                    ternaryConditionOf(peelCallable(call->getCallee())))
-              ternaryCalleeConditions.insert(cond);
+          if (!call->getDirectCallee()) {
+            llvm::SmallVector<const clang::Expr *, 4> conds;
+            collectTernaryConditions(peelCallable(call->getCallee()), conds);
+            if (!conds.empty()) {
+              ternaryCalleeBlocks.insert(block);
+              for (const clang::Expr *cond : conds)
+                ternaryCalleeConditions.insert(cond);
+            }
+          }
       }
     }
 
     using SpanKey = std::tuple<std::string, unsigned, unsigned>;
     auto spanKeyFor = [this](const clang::CallExpr *call) -> SpanKey {
+      // B5 (C15): match CastHistoryVisitor::sourceSpan and fptrCallAtSpan by
+      // spelling the call location so macro-expanded calls retain D31 facts.
+      clang::SourceManager &sm = context.getSourceManager();
       clang::PresumedLoc loc =
-          context.getSourceManager().getPresumedLoc(call->getExprLoc());
+          sm.getPresumedLoc(sm.getSpellingLoc(call->getExprLoc()));
       return SpanKey{loc.isValid() ? std::string(loc.getFilename()) : "",
                      loc.isValid() ? loc.getLine() : 0,
                      loc.isValid() ? loc.getColumn() : 0};
@@ -2415,7 +2662,7 @@ private:
             flags.hasTop = true; // r2 review F1/F4/F6: slot writers unknown
             definedReaches = true;
           }
-          if (table.slotHasNull(element.slotDecl)) {
+          if (table.slotHasNull(element.slotDecl) && !element.nonNullRefined) {
             functions.push_back(makeElement(FptrElementKind::Null, "null", "",
                                             element.guardAlternatives));
             flags.hasNull = true;
@@ -2504,7 +2751,9 @@ private:
             if (vd->hasGlobalStorage())
               continue;
             if (vd->getInit())
-              state.values[vd] = targetsOf(vd->getInit(), state, /*copySite=*/true);
+              state.values[vd] =
+                  targetsOf(vd->getInit(), state, /*copySite=*/true,
+                            &targetOverflow);
             else
               state.values[vd].assign(
                   1, makeElement(FptrElementKind::Undef, "undef", "",
@@ -2518,7 +2767,9 @@ private:
             continue;
           const auto *vd = carrierDeclFromExpr(bo->getLHS());
           if (vd)
-            state.values[vd] = targetsOf(bo->getRHS(), state, /*copySite=*/true);
+            state.values[vd] =
+                targetsOf(bo->getRHS(), state, /*copySite=*/true,
+                          &targetOverflow);
           else if (!llvm::isa<clang::DeclRefExpr>(
                        bo->getLHS()->IgnoreParenImpCasts()))
             // `*pp = f`, `s->fp = f`, `*(void **)&h = ...`: any store
@@ -2543,7 +2794,9 @@ private:
             applyCallEffects(state, call);
             continue;
           }
-          recordCall(call, targetsOf(callee, state));
+          recordCall(call,
+                     targetsOf(callee, state, /*copySite=*/false,
+                               &targetOverflow));
           applyCallEffects(state, call);
         }
       }
@@ -2554,10 +2807,23 @@ private:
           continue;
         std::optional<FptrGuardEvidence> evidence = edgeEvidence(block, succ);
         FptrPathState next = state;
-        const bool calleeTernaryEdge =
+        bool calleeTernaryEdge =
             evidence && evidence->condition &&
             ternaryCalleeConditions.count(
                 evidence->condition->IgnoreParenImpCasts());
+        if (!calleeTernaryEdge && evidence) {
+          // D5: an enclosing `if` controlling a direct ternary callee block
+          // must still label `pathGuards` even when no carrier is relevant.
+          for (const clang::CFGBlock *callBlock : ternaryCalleeBlocks) {
+            const llvm::SmallVector<clang::CFGBlock *, 4> &deps =
+                controlDependencies.getControlDependencies(
+                    const_cast<clang::CFGBlock *>(callBlock));
+            if (llvm::is_contained(deps, block)) {
+              calleeTernaryEdge = true;
+              break;
+            }
+          }
+        }
         applyEdge(next, evidence, relevantForEdge(block, succ, evidence),
                   calleeTernaryEdge);
         if (backEdges.count({block, succ}))
@@ -2706,6 +2972,72 @@ fptrCallAtSpan(const clang::FunctionDecl *subject, const SourceSpan &span) {
   return nullptr;
 }
 
+// F65/F66: CFG-aware fn-type cast UB classification.  Evaluates every CFG
+// target reaching each indirect call (falling back to AST resolution when no
+// CFG entry exists or the entry is incomplete) and takes the worst ubKind.
+inline std::map<std::tuple<std::string, unsigned, unsigned>, std::string>
+fnTypeCastUbKindsWithCFG(const clang::FunctionDecl *subject,
+                         const FptrCFGTable &table) {
+  using SpanKey = std::tuple<std::string, unsigned, unsigned>;
+  std::map<SpanKey, std::string> out;
+  if (!subject || !subject->hasBody())
+    return out;
+  clang::ASTContext &context = subject->getASTContext();
+  clang::SourceManager &sm = context.getSourceManager();
+  const std::map<SpanKey, std::string> astFallback = fnTypeCastUbKinds(subject);
+
+  std::function<void(const clang::Stmt *)> walk = [&](const clang::Stmt *stmt) {
+    if (!stmt)
+      return;
+    if (const auto *call = llvm::dyn_cast<clang::CallExpr>(stmt)) {
+      if (!call->getDirectCallee()) {
+        const clang::PresumedLoc loc =
+            sm.getPresumedLoc(sm.getSpellingLoc(call->getExprLoc()));
+        if (loc.isValid()) {
+          const SpanKey key{loc.getFilename() ? loc.getFilename() : "",
+                            loc.getLine(), loc.getColumn()};
+          clang::QualType via =
+              call->getCallee()->IgnoreParenImpCasts()->getType();
+          if (via->isFunctionType())
+            via = context.getPointerType(via);
+          const clang::Expr *calleeKey = fptrPeelCallable(call->getCallee());
+          const clang::Expr *strippedKey =
+              fptrStripFunctionValueCasts(calleeKey);
+          const FptrCFGEntry *cfgEntry =
+              table.lookup(strippedKey ? strippedKey : calleeKey);
+          if (!cfgEntry && calleeKey)
+            cfgEntry = table.lookup(calleeKey);
+          if (cfgEntry && via->isFunctionPointerType()) {
+            for (const FptrCFGTarget &target : cfgEntry->targets) {
+              if (!target.decl)
+                continue;
+              const std::string kind =
+                  classifyFnTypeCast(context, target.decl, via, call);
+              if (kind != "none") {
+                std::string &prev = out[key];
+                if (fptrUbKindRank(kind) > fptrUbKindRank(prev))
+                  prev = kind;
+              }
+            }
+          }
+          if (!cfgEntry || cfgEntry->incomplete) {
+            auto fb = astFallback.find(key);
+            if (fb != astFallback.end() && fb->second != "none") {
+              std::string &prev = out[key];
+              if (fptrUbKindRank(fb->second) > fptrUbKindRank(prev))
+                prev = fb->second;
+            }
+          }
+        }
+      }
+    }
+    for (const clang::Stmt *child : stmt->children())
+      walk(child);
+  };
+  walk(subject->getBody());
+  return out;
+}
+
 inline void annotateDispatchCorrelation(
     IndirectCallResolutionFacet &facet,
     const std::vector<PointerUseRecord> *uses,
@@ -2713,6 +3045,27 @@ inline void annotateDispatchCorrelation(
   using namespace detail_fptr;
   if (!uses || !subject || facet.sites.empty())
     return;
+
+  // F65/F66: refine site/facet ubKind over CFG targets + K&R prototypes before
+  // dispatch-correlation checks (so single-target sites are covered too).
+  const std::map<std::tuple<std::string, unsigned, unsigned>, std::string>
+      cfgUbKinds = fnTypeCastUbKindsWithCFG(subject, table);
+  facet.signatureMismatch = false;
+  facet.ubKind = "none";
+  for (IndirectCallSiteFacet &site : facet.sites) {
+    site.signatureMismatch = false;
+    site.ubKind = "none";
+    const auto ub = cfgUbKinds.find(spanKey(site.span));
+    if (ub != cfgUbKinds.end() && ub->second != "none") {
+      site.signatureMismatch = true;
+      site.ubKind = ub->second;
+    }
+    facet.signatureMismatch = facet.signatureMismatch || site.signatureMismatch;
+    if (fptrUbKindRank(site.ubKind) > fptrUbKindRank(facet.ubKind))
+      facet.ubKind = site.ubKind;
+  }
+  if (facet.signatureMismatch && facet.ubKind == "none")
+    facet.ubKind = "signature-incompatible";
 
   // Single-target sites are not a dispatch-correlation question; skip the AST
   // walk unless at least one site has several targets.
