@@ -219,6 +219,41 @@ int via_addr(void *ctx) { h cb = (h)&use_long; return cb(ctx); }
 int via_deref(void *ctx) { h cb = (h)use_long; return (*cb)(ctx); }
 """
 
+F36_SHAPE = r"""
+typedef int (*handler_t)(void *);
+static int use_int(void *p) { int *q = p; return *q; }
+static int use_dbl(void *p) { double *q = p; return (int)*q; }
+static int use_lng(void *p) { long *q = p; return (int)*q; }
+int run(int a, int b, void *ctx) {
+  handler_t cb = 0;
+  if (a) cb = use_int; else cb = use_dbl;
+  if (b) cb = use_lng;
+  return cb(ctx);
+}
+"""
+
+C14_SHAPE = r"""
+typedef int (*handler_t)(void *);
+static int use_int(void *p) { int *q = p; return *q; }
+int run(int a, void *ctx) {
+  handler_t cb;
+  if (a) cb = use_int; else cb = use_int;
+  return cb(ctx);
+}
+"""
+
+D1_SHAPE = r"""
+typedef int (*handler_t)(void *);
+static int use_int(void *p) { int *q = p; return *q; }
+static int use_lng(void *p) { long *q = p; return (int)*q; }
+int run(int a, int b, void *ctx) {
+  handler_t cb = use_int;
+  if (a) cb = use_int; else cb = use_int;
+  if (b) cb = use_lng;
+  return cb(ctx);
+}
+"""
+
 PER_FUNCTION = r"""
 typedef int (*handler_t)(void *);
 static int h0(void *p) { int *q = p; return *q; }
@@ -344,6 +379,28 @@ with tempfile.TemporaryDirectory(prefix="fptr-m2-review-") as tmp:
                       "--fptr-cfg-max-guard-alternatives=8")
     check("[always] use_int" in text and "[[*]]" not in text,
           "guard-absorbed: unguarded alternative must not be widened away")
+
+    # D1/C1: an exact complement collapse is labelable.  A later if labels
+    # the surviving targets and the ternary-of-joins keeps every path.
+    doc, text = probe("f36-shape", F36_SHAPE)
+    check("[(a) && (!(b))] use_int" in text,
+          "f36-shape: use_int guard must be a && !(b)")
+    check("[(!(a)) && (!(b))] use_dbl" in text,
+          "f36-shape: use_dbl guard must be !(a) && !(b)")
+    check("[(b)] use_lng" in text, "f36-shape: use_lng guard must be b")
+    subject = next(s for s in doc.get("subjects", [])
+                   if s.get("entity") == "run::ctx")
+    check(subject.get("primaryCategory") == "GuardedActiveReinterpretation",
+          "f36-shape: category must stay Guarded")
+
+    doc, text = probe("c14-shape", C14_SHAPE)
+    check("[always] use_int" in text,
+          "c14-shape: same target on both arms must print [always]")
+
+    doc, text = probe("d1-shape", D1_SHAPE)
+    check("[(!(b))] use_int" in text,
+          "d1-shape: surviving target must gain !(b) after a later if")
+    check("[(b)] use_lng" in text, "d1-shape: new target must be guarded by b")
 
     # Item 9: an unguarded same-TU fnptr transfer must not turn the callee
     # leaf's local guard into a route guard.  The expected values are the

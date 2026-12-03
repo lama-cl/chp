@@ -553,6 +553,21 @@ inline const clang::Expr *fptrStripFunctionValueCasts(const clang::Expr *expr) {
   return current ? current->IgnoreParenImpCasts() : nullptr;
 }
 
+// Must stay in sync with CastHistoryVisitor.h::peelCallableCallee.
+// Strips parens, implicit casts, and function-designator dereferences so
+// `(*cb)(x)` and `cb(x)` normalize to the same callee key.
+inline const clang::Expr *fptrPeelCallable(const clang::Expr *expr) {
+  if (!expr)
+    return nullptr;
+  expr = expr->IgnoreParenImpCasts();
+  while (const auto *uo = llvm::dyn_cast<clang::UnaryOperator>(expr)) {
+    if (uo->getOpcode() != clang::UO_Deref || !uo->getType()->isFunctionType())
+      break;
+    expr = uo->getSubExpr()->IgnoreParenImpCasts();
+  }
+  return expr;
+}
+
 // The solver stores syntax, not text.  Guard text is rendered by the visitor's
 // own printer at S6 so it stays byte-identical with existing guard output.
 struct FptrGuardEvidence {
@@ -1171,7 +1186,7 @@ private:
       const FptrGuardConjunction &a, const FptrGuardConjunction &b) {
     FptrGuardConjunction out;
     for (size_t i = 0; i < a.size(); ++i)
-      if (!sameEvidence(a[i], b[i]))
+      if (sameEvidence(a[i], b[i]))
         out.push_back(a[i]);
     return out;
   }
@@ -1230,8 +1245,13 @@ private:
       return llvm::SmallVector<FptrGuardConjunction, 4>{
           FptrGuardConjunction()};
 
-    // [X ∧ g] ∨ [X ∧ !(g)] -> [X].  Bound the passes so a malformed guard
-    // set cannot spin; the target cap still widens the target set separately.
+    // [X ∧ g] ∨ [X ∧ !(g)] -> [X].  The collapse is exact: every path holds
+    // the same guarded target, so the surviving conjunction is the shared
+    // condition X.  mergeTargets only merges guards for the same target decl,
+    // so different targets never meet here.  An empty collapse is the
+    // unrefined entry [] -- labelable by later edges -- not the absorbing
+    // sentinel.  Bound the passes so a malformed guard set cannot spin; the
+    // target cap still widens the target set separately.
     const unsigned passes = std::max(1u, 2u * static_cast<unsigned>(work.size()));
     for (unsigned pass = 0; pass < passes; ++pass) {
       bool changed = false;
@@ -1245,7 +1265,7 @@ private:
           work.erase(work.begin() + i);
           if (merged.empty())
             return llvm::SmallVector<FptrGuardConjunction, 4>{
-                absorbedConjunction()};
+                FptrGuardConjunction()};
           addUniqueConjunction(work, std::move(merged));
           changed = true;
           break;
@@ -1385,15 +1405,22 @@ private:
   }
 
   static const clang::Expr *peelCallable(const clang::Expr *expr) {
-    if (!expr)
-      return nullptr;
-    expr = expr->IgnoreParenImpCasts();
-    while (const auto *uo = llvm::dyn_cast<clang::UnaryOperator>(expr)) {
-      if (uo->getOpcode() != clang::UO_Deref || !uo->getType()->isFunctionType())
-        break;
-      expr = uo->getSubExpr()->IgnoreParenImpCasts();
-    }
-    return expr;
+    return fptrPeelCallable(expr);
+  }
+
+  // B1: MemberExpr and ArraySubscriptExpr callees are unmodeled storage forms
+  // until M3b/M3c models those slots.  Skip emitting CFG entries and
+  // Top("unsupported-rhs") call-element flags for them so Seam S6 and Seam S8
+  // fall through cleanly to existing AST L0 functionPointerFieldTargetSets.
+  static bool isUnmodeledStorageCallee(const clang::Expr *peeledCallee) {
+    if (!peeledCallee)
+      return false;
+    const clang::Expr *base = fptrStripFunctionValueCasts(peeledCallee);
+    if (!base)
+      base = peeledCallee;
+    base = peelCallable(base);
+    return base && (llvm::isa<clang::MemberExpr>(base) ||
+                    llvm::isa<clang::ArraySubscriptExpr>(base));
   }
 
   static llvm::SmallVector<FptrGuardConjunction, 4>
@@ -1409,7 +1436,17 @@ private:
           }))
         addUniqueConjunction(out, conjunction);
     }
-    return out.empty() ? conjunctions : out;
+    if (!out.empty())
+      return out;
+    // D31: a complement merge can collapse [g] v [!(g)] to an absorbed []
+    // before a ternary arm split re-reads the condition.  The arm is still
+    // selected by this condition, so rebuild the arm guard instead of
+    // inheriting the merged/unguarded alternative.
+    if (llvm::any_of(conjunctions, [](const FptrGuardConjunction &conjunction) {
+          return conjunction.empty() || isAbsorbedConjunction(conjunction);
+        }))
+      return {FptrGuardConjunction{FptrGuardEvidence{condition, polarity}}};
+    return conjunctions;
   }
 
   static FptrCFGTarget makeElement(
@@ -1429,8 +1466,69 @@ private:
     return makeElement(FptrElementKind::Top, reason, reason, guards);
   }
 
+  // D7: conjoin a copied carrier's guard with the path condition at the copy
+  // site.  Each arm of the cross product is one call-site condition; the
+  // empty conjunction is the identity, and the absorbed sentinel normalizes
+  // to it because "reachable on any path" carries no condition to keep.  An
+  // alternative naming both polarities of one condition is unsatisfiable and
+  // is dropped instead of widened.
+  static bool isContradictoryConjunction(const FptrGuardConjunction &c) {
+    for (size_t i = 0; i < c.size(); ++i) {
+      if (c[i].absorbed || c[i].unknown)
+        continue;
+      for (size_t j = i + 1; j < c.size(); ++j) {
+        if (c[j].absorbed || c[j].unknown)
+          continue;
+        if (c[i].condition == c[j].condition &&
+            c[i].polarity != c[j].polarity)
+          return true;
+      }
+    }
+    return false;
+  }
+
+  llvm::SmallVector<FptrGuardConjunction, 4>
+  conjoinGuardLists(const llvm::SmallVector<FptrGuardConjunction, 4> &a,
+                    const llvm::SmallVector<FptrGuardConjunction, 4> &b) {
+    if (a.empty())
+      return b;
+    if (b.empty())
+      return a;
+    llvm::SmallVector<FptrGuardConjunction, 4> out;
+    bool sawUnknown = false;
+    for (const FptrGuardConjunction &leftRaw : a) {
+      if (isUnknownConjunction(leftRaw)) {
+        sawUnknown = true;
+        continue;
+      }
+      FptrGuardConjunction left =
+          isAbsorbedConjunction(leftRaw) ? FptrGuardConjunction() : leftRaw;
+      for (const FptrGuardConjunction &rightRaw : b) {
+        if (isUnknownConjunction(rightRaw)) {
+          sawUnknown = true;
+          continue;
+        }
+        FptrGuardConjunction merged = left;
+        if (!isAbsorbedConjunction(rightRaw))
+          merged.append(rightRaw.begin(), rightRaw.end());
+        canonicalize(merged);
+        if (isContradictoryConjunction(merged))
+          continue;
+        addUniqueConjunction(out, std::move(merged));
+      }
+    }
+    if (sawUnknown)
+      return llvm::SmallVector<FptrGuardConjunction, 4>{unknownConjunction()};
+    if (out.size() > maxGuardAlternatives) {
+      guardOverflow = true;
+      return llvm::SmallVector<FptrGuardConjunction, 4>{unknownConjunction()};
+    }
+    return out;
+  }
+
   llvm::SmallVector<FptrCFGTarget, 4>
-  targetsOf(const clang::Expr *expr, FptrPathState &state) const {
+  targetsOf(const clang::Expr *expr, FptrPathState &state,
+            bool copySite = false) {
     llvm::SmallVector<FptrCFGTarget, 4> out;
     if (isNullConstant(expr)) {
       out.push_back(
@@ -1463,12 +1561,12 @@ private:
     if (const auto *co = llvm::dyn_cast<clang::ConditionalOperator>(e)) {
       const clang::Expr *cond =
           co->getCond() ? co->getCond()->IgnoreParenImpCasts() : nullptr;
-      auto arms = targetsOf(co->getTrueExpr(), state);
+      auto arms = targetsOf(co->getTrueExpr(), state, copySite);
       for (FptrCFGTarget &target : arms)
         target.guardAlternatives =
             guardsForPolarity(state.pathGuards, cond, true);
       out.append(arms.begin(), arms.end());
-      arms = targetsOf(co->getFalseExpr(), state);
+      arms = targetsOf(co->getFalseExpr(), state, copySite);
       for (FptrCFGTarget &target : arms)
         target.guardAlternatives =
             guardsForPolarity(state.pathGuards, cond, false);
@@ -1478,12 +1576,12 @@ private:
     if (const auto *co = llvm::dyn_cast<clang::BinaryConditionalOperator>(e)) {
       const clang::Expr *cond =
           co->getCond() ? co->getCond()->IgnoreParenImpCasts() : nullptr;
-      auto arms = targetsOf(co->getCommon(), state);
+      auto arms = targetsOf(co->getCommon(), state, copySite);
       for (FptrCFGTarget &target : arms)
         target.guardAlternatives =
             guardsForPolarity(state.pathGuards, cond, true);
       out.append(arms.begin(), arms.end());
-      arms = targetsOf(co->getFalseExpr(), state);
+      arms = targetsOf(co->getFalseExpr(), state, copySite);
       for (FptrCFGTarget &target : arms)
         target.guardAlternatives =
             guardsForPolarity(state.pathGuards, cond, false);
@@ -1528,8 +1626,18 @@ private:
     }
     if (const auto *vd = llvm::dyn_cast<clang::ValueDecl>(dre->getDecl())) {
       auto it = state.values.find(canonicalCarrier(vd));
-      if (it != state.values.end())
-        return it->second;
+      if (it != state.values.end()) {
+        if (!copySite)
+          return it->second;
+        // The source carrier may be defined outside this control region, so
+        // applyEdge never relabelled it (D7).  The copy inherits the value
+        // under the copy-site path condition.
+        llvm::SmallVector<FptrCFGTarget, 4> copied = it->second;
+        for (FptrCFGTarget &target : copied)
+          target.guardAlternatives =
+              conjoinGuardLists(target.guardAlternatives, state.pathGuards);
+        return copied;
+      }
     }
     out.push_back(topElement("unsupported-rhs", state.pathGuards));
     return out;
@@ -2396,7 +2504,7 @@ private:
             if (vd->hasGlobalStorage())
               continue;
             if (vd->getInit())
-              state.values[vd] = targetsOf(vd->getInit(), state);
+              state.values[vd] = targetsOf(vd->getInit(), state, /*copySite=*/true);
             else
               state.values[vd].assign(
                   1, makeElement(FptrElementKind::Undef, "undef", "",
@@ -2410,7 +2518,7 @@ private:
             continue;
           const auto *vd = carrierDeclFromExpr(bo->getLHS());
           if (vd)
-            state.values[vd] = targetsOf(bo->getRHS(), state);
+            state.values[vd] = targetsOf(bo->getRHS(), state, /*copySite=*/true);
           else if (!llvm::isa<clang::DeclRefExpr>(
                        bo->getLHS()->IgnoreParenImpCasts()))
             // `*pp = f`, `s->fp = f`, `*(void **)&h = ...`: any store
@@ -2428,6 +2536,10 @@ private:
           if (!callee) {
             FptrCallElements &flags = callElementFlags[spanKeyFor(call)];
             flags.hasTop = true;
+            applyCallEffects(state, call);
+            continue;
+          }
+          if (isUnmodeledStorageCallee(callee)) {
             applyCallEffects(state, call);
             continue;
           }
@@ -2488,7 +2600,9 @@ private:
         entry.incomplete = flags->second.hasTop || flags->second.hasParam;
       finalizeEntry(entry);
       const clang::Expr *raw = kv.first->getCallee();
-      table.record(raw, fptrStripFunctionValueCasts(raw), std::move(entry));
+      const clang::Expr *peeled = peelCallable(raw);
+      const clang::Expr *key = peeled ? peeled : raw;
+      table.record(key, fptrStripFunctionValueCasts(key), std::move(entry));
     }
     for (const auto &kv : callElementFlags)
       table.recordCallElements(kv.first, kv.second);
@@ -2678,8 +2792,12 @@ inline void annotateDispatchCorrelation(
     // subject argument.  `per-iteration-subject` needs fresh-subject loop
     // evidence that the M2 CFG does not model, so those sites stay unrelated.
     bool correlated = false;
+    const clang::Expr *calleeKey = fptrPeelCallable(call->getCallee());
+    const clang::Expr *strippedKey = fptrStripFunctionValueCasts(calleeKey);
     const FptrCFGEntry *entry =
-        table.lookup(fptrStripFunctionValueCasts(call->getCallee()));
+        table.lookup(strippedKey ? strippedKey : calleeKey);
+    if (!entry && calleeKey)
+      entry = table.lookup(calleeKey);
     if (entry && argIndex < call->getNumArgs()) {
       const clang::Expr *argument = call->getArg(argIndex);
       for (const FptrCFGTarget &target : entry->targets) {
