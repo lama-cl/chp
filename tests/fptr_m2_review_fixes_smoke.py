@@ -301,6 +301,32 @@ int run(int a, int b, int c, void *ctx) {
 }
 """
 
+D5_SHAPE = r"""
+typedef int (*handler_t)(void *);
+static int use_int(void *p) { int *q = p; return *q; }
+static int use_dbl(void *p) { double *q = p; return (int)*q; }
+int run(handler_t h, void *ctx) {
+  handler_t cb = h ?: use_dbl;
+  return cb(ctx);
+}
+"""
+
+GUARDED_TERNARY_NULL = r"""
+typedef int (*handler_t)(void *);
+static int use_int(void *p) { int *q = p; return *q; }
+static int use_dbl(void *p) { double *q = p; return (int)*q; }
+int run_null_fallback(int g, int c, void *ctx) {
+  handler_t cb = 0;
+  if (g) cb = c ? use_int : use_dbl;
+  return cb(ctx);
+}
+int run_ternary_null_check(int g, int c, void *ctx) {
+  handler_t cb = 0;
+  if (g) cb = c ? use_int : use_dbl;
+  return cb ? cb(ctx) : 0;
+}
+"""
+
 D6_SHAPE = r"""
 typedef int (*handler_t)(void *);
 static int use_int(void *p) { int *q = p; return *q; }
@@ -432,6 +458,138 @@ static int normal_target(void *p) { int *q = p; return *q; }
 int normal(void *ctx) {
   handler_t cb = normal_target;
   return cb(ctx);
+}
+"""
+
+M2C_GOTO_RETRY = r"""
+typedef int (*handler_t)(void *);
+static int use_int(void *p) { int *q = p; return *q; }
+static int use_dbl(void *p) { double *q = p; return (int)*q; }
+int run(int r, void *x) {
+  handler_t cb = use_int;
+  int rc;
+again:
+  rc = cb(x);
+  if (r-- > 0) {
+    cb = use_dbl;
+    goto again;
+  }
+  return rc;
+}
+"""
+
+M2C_LOOP_SWITCH = r"""
+typedef int (*handler_t)(void *);
+static int use_int(void *p) { int *q = p; return *q; }
+static int use_dbl(void *p) { double *q = p; return (int)*q; }
+int run(int s, void *x) {
+  handler_t cb = use_int;
+  for (;;) {
+    switch (s) {
+    case 0:
+      cb = use_dbl;
+      s = 1;
+      continue;
+    case 1:
+      if (cb(x) > 0)
+        return 1;
+      s = 2;
+      break;
+    default:
+      return 0;
+    }
+  }
+}
+"""
+
+M2C_SHORT_CIRCUIT = r"""
+typedef int (*handler_t)(void *);
+static int use_int(void *p) { int *q = p; return *q; }
+static int use_dbl(void *p) { double *q = p; return (int)*q; }
+int run_and(int a, int b, void *x) {
+  handler_t cb = use_int;
+  if (a && b) cb = use_dbl;
+  return cb(x);
+}
+int run_or(int a, int b, void *x) {
+  handler_t cb = use_int;
+  if (a || b) cb = use_dbl;
+  return cb(x);
+}
+int run_combo(int a, int b, int c, void *x) {
+  handler_t cb = use_int;
+  if ((a || b) && c) cb = use_dbl;
+  return cb(x);
+}
+int run_null_and(int flag, int set, void *x) {
+  handler_t cb = 0;
+  if (set) cb = use_int;
+  if (cb && flag) return cb(x);
+  return 0;
+}
+int run_null_rhs_call(int set, void *x) {
+  handler_t cb = 0;
+  if (set) cb = use_int;
+  return (cb && cb(x)) ? 1 : 0;
+}
+int run_null_or_call(int set, void *x) {
+  handler_t cb = 0;
+  if (set) cb = use_int;
+  return (!cb || cb(x)) ? 1 : 0;
+}
+int run_eq_and(int flag, handler_t cb, void *x) {
+  if (cb == use_int && flag) return cb(x);
+  return 0;
+}
+"""
+
+M2C_GOTO_CLEANUP_AND_COMBO = r"""
+typedef int (*handler_t)(void *);
+static int use_int(void *p) { int *q = p; return *q; }
+static int use_dbl(void *p) { double *q = p; return (int)*q; }
+static int use_lng(void *p) { long *q = p; return (int)*q; }
+int run_cleanup(int err, void *x) {
+  handler_t cb = use_int;
+  if (err) {
+    cb = use_dbl;
+    goto out;
+  }
+  err = 1;
+out:
+  return cb(x);
+}
+int run_irreducible(int entry, int n, void *x) {
+  handler_t cb = use_int;
+  if (entry)
+    goto mid;
+loop:
+  cb = use_dbl;
+mid:
+  if (n-- > 0) {
+    (void)cb(x);
+    goto loop;
+  }
+  return 0;
+}
+int run_switch_ternary(int k, int c, void *x) {
+  handler_t cb = use_int;
+  switch (k) {
+  case 0: cb = c ? use_dbl : use_lng; break;
+  default: cb = use_int; break;
+  }
+  return cb(x);
+}
+int run_computed_goto(int idx, void *x) {
+  void *jt[2] = { &&L0, &&L1 };
+  handler_t cb = use_int;
+  goto *jt[idx & 1];
+L0:
+  cb = use_int;
+  goto done;
+L1:
+  cb = use_dbl;
+done:
+  return cb(x);
 }
 """
 
@@ -597,6 +755,30 @@ with tempfile.TemporaryDirectory(prefix="fptr-m2-review-") as tmp:
         check(g in text, f"d4-shape: missing guard {g}")
     check_partition("d4-shape", facet(doc.get("subjects", []), "run::ctx")["sites"][0], ("b", "c"))
 
+    # D5: GNU binary conditional `h ?: use_dbl` with formal Param stays parametric.
+    doc, _ = probe("d5-shape", D5_SHAPE)
+    f_d5 = facet(doc.get("subjects", []), "run::ctx")
+    check(f_d5.get("state") == "parametric" and f_d5.get("fixpoint") == "quiescent"
+          and f_d5.get("indirectCallUndef") == "none",
+          f"d5-shape: unexpected facet {f_d5}")
+
+    # Review C/C1-C14: guarded ternary with null fallback vs ternary null-check `cb ? cb(ctx) : 0`.
+    doc, text = probe("guarded-ternary-null", GUARDED_TERNARY_NULL)
+    f_gnf = facet(doc.get("subjects", []), "run_null_fallback::ctx")
+    check(f_gnf.get("state") == "set" and f_gnf.get("layer") == "L0"
+          and f_gnf.get("indirectCallUndef") == "may"
+          and f_gnf.get("indirectCallUndefKind") == "null",
+          f"guarded-ternary-null fallback: unexpected facet {f_gnf}")
+    check_partition("guarded-ternary-null-fallback", f_gnf["sites"][0], ("g", "c"), reach_expr="g")
+    f_gnc = facet(doc.get("subjects", []), "run_ternary_null_check::ctx")
+    check(f_gnc.get("state") == "set" and f_gnc.get("layer") == "L0"
+          and f_gnc.get("indirectCallUndef") == "none"
+          and f_gnc.get("indirectCallUndefKind") == "none",
+          f"guarded-ternary-null check: null must be refined away: {f_gnc}")
+    for tg in f_gnc["sites"][0].get("targetGuards", []):
+        check(tg.get("guarded") is True and any("(g)" in g and "(cb)" in g for g in tg.get("guards", [])),
+              f"guarded-ternary-null check: missing enclosing g && cb guard in {tg}")
+
     doc, text = probe("d6-shape", D6_SHAPE)
     f = facet(doc.get("subjects", []), "run::ctx")
     check(f.get("fixpoint") == "quiescent", "d6-shape: loop fixpoint must be quiescent")
@@ -691,6 +873,82 @@ with tempfile.TemporaryDirectory(prefix="fptr-m2-review-") as tmp:
           "capped::ctx: expected fixpoint=capped")
     check(facet(doc.get("subjects", []), "normal::ctx").get("fixpoint") == "quiescent",
           "normal::ctx: unrelated function must stay quiescent")
+
+    # M2c: goto, &&/|| short-circuit labels, and combined control flow.
+    doc, _ = probe("m2c-goto-retry", M2C_GOTO_RETRY)
+    subj = next(s for s in doc.get("subjects", []) if s.get("entity") == "run::x")
+    f = subj.get("indirectCallResolution", {})
+    check(subj.get("primaryCategory") == "UnguardedMultiTargetActiveReinterpretation",
+          f"m2c-goto-retry: unexpected category {subj.get('primaryCategory')}")
+    check(f.get("state") == "set" and f.get("layer") == "L0"
+          and f.get("dispatchCorrelation") == "unrelated"
+          and f.get("fixpoint") == "quiescent",
+          f"m2c-goto-retry: unexpected facet {f}")
+    check(all(tg.get("guarded") is False for tg in f["sites"][0].get("targetGuards", [])),
+          f"m2c-goto-retry: back-edge targets must stay unguarded: {f['sites'][0]}")
+
+    doc, text = probe("m2c-loop-switch", M2C_LOOP_SWITCH)
+    subj = next(s for s in doc.get("subjects", []) if s.get("entity") == "run::x")
+    f = subj.get("indirectCallResolution", {})
+    check(subj.get("primaryCategory") == "UnguardedMultiTargetActiveReinterpretation",
+          f"m2c-loop-switch: unexpected category {subj.get('primaryCategory')}")
+    check(f.get("state") == "set" and f.get("layer") == "L0"
+          and f.get("dispatchCorrelation") == "unrelated"
+          and f.get("fixpoint") == "quiescent",
+          f"m2c-loop-switch: unexpected facet {f}")
+    check("s == 0 &&" not in text and "&& (s == 1)" not in text,
+          "m2c-loop-switch: stale cross-iteration switch guard leaked across back edge")
+
+    doc, text = probe("m2c-short-circuit", M2C_SHORT_CIRCUIT)
+    f_and = facet(doc.get("subjects", []), "run_and::x")
+    check(f_and.get("state") == "set" and f_and.get("layer") == "L0"
+          and f_and.get("fixpoint") == "quiescent",
+          f"m2c-short-circuit run_and: unexpected facet {f_and}")
+    check("[(a) && (b)] use_dbl" in text,
+          "m2c-short-circuit run_and: missing exact (a) && (b) guard")
+    check_partition("m2c-short-circuit-and", f_and["sites"][0], ("a", "b"))
+
+    f_or = facet(doc.get("subjects", []), "run_or::x")
+    check_partition("m2c-short-circuit-or", f_or["sites"][0], ("a", "b"))
+
+    f_combo = facet(doc.get("subjects", []), "run_combo::x")
+    check_partition("m2c-short-circuit-combo", f_combo["sites"][0], ("a", "b", "c"))
+
+    for fn_name in ("run_null_and::x", "run_null_rhs_call::x", "run_null_or_call::x"):
+        f_null = facet(doc.get("subjects", []), fn_name)
+        check(f_null.get("state") == "exact" and f_null.get("layer") == "L0"
+              and f_null.get("indirectCallUndef") == "none"
+              and f_null.get("indirectCallUndefKind") == "none",
+              f"m2c-short-circuit {fn_name}: null must be refined away: {f_null}")
+
+    f_eq = facet(doc.get("subjects", []), "run_eq_and::x")
+    check(f_eq.get("state") == "exact" and f_eq.get("layer") == "L0"
+          and f_eq["sites"][0].get("targets") == ["use_int"],
+          f"m2c-short-circuit run_eq_and: expected exact use_int, got {f_eq}")
+
+    doc, _ = probe("m2c-goto-cleanup-combo", M2C_GOTO_CLEANUP_AND_COMBO)
+    f_clean = facet(doc.get("subjects", []), "run_cleanup::x")
+    check(f_clean.get("state") == "set" and f_clean.get("layer") == "L0",
+          f"m2c-cleanup: unexpected facet {f_clean}")
+    check_partition("m2c-cleanup", f_clean["sites"][0], ("err",))
+
+    f_irred = facet(doc.get("subjects", []), "run_irreducible::x")
+    check(f_irred.get("state") == "set" and f_irred.get("layer") == "L0"
+          and sorted(f_irred["sites"][0].get("targets", [])) == ["use_dbl", "use_int"]
+          and f_irred.get("fixpoint") == "quiescent",
+          f"m2c-irreducible: unexpected facet {f_irred}")
+
+    f_sw_tern = facet(doc.get("subjects", []), "run_switch_ternary::x")
+    check(f_sw_tern.get("state") == "set" and f_sw_tern.get("layer") == "L0"
+          and sorted(f_sw_tern["sites"][0].get("targets", [])) == ["use_dbl", "use_int", "use_lng"]
+          and f_sw_tern.get("fixpoint") == "quiescent",
+          f"m2c-switch-ternary: unexpected facet {f_sw_tern}")
+
+    f_cgoto = facet(doc.get("subjects", []), "run_computed_goto::x")
+    check(f_cgoto.get("state") == "set" and f_cgoto.get("layer") == "L0"
+          and sorted(f_cgoto["sites"][0].get("targets", [])) == ["use_dbl", "use_int"]
+          and f_cgoto.get("fixpoint") == "quiescent",
+          f"m2c-computed-goto: unexpected facet {f_cgoto}")
 
 if failures:
     for failure in failures:

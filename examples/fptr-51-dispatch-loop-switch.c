@@ -8,7 +8,7 @@
 //
 // @fptr-fact F51 dispatch-loop-switch
 // @subject   run::x
-// @baseline  category=MonomorphicActiveSpecialization callback=ResolvedCallback behavior=ConcreteSpecializedRead types=double* resolution=exact@L0 sigmismatch=false
+// @baseline  category=UnguardedMultiTargetActiveReinterpretation callback=ResolvedCallback behavior=MultiTypeRead types=double*,int* resolution=set@L0 sigmismatch=false ubkind=none dispatch=unrelated undeffptrcall=none undeffptrkind=none
 // @expected  types=double*,int* resolution=set@L0 dispatch=unrelated
 typedef int (*handler_t)(void *);
 static int use_int(void *p) { int *q = p; return *q; }

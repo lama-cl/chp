@@ -1839,6 +1839,35 @@ private:
     return std::nullopt;
   }
 
+  // M2c: recursively decompose guaranteed boolean conjuncts (`A && B` when true,
+  // `A || B` when false via De Morgan, unwrapping outer `!`) so null and
+  // equality refinement work across compound short-circuit conditions.
+  static void collectActiveBooleanAtoms(
+      const clang::Expr *expr, bool polarity,
+      llvm::SmallVectorImpl<std::pair<const clang::Expr *, bool>> &out,
+      unsigned depth = 0) {
+    if (!expr || depth > 16)
+      return;
+    const clang::Expr *e = unwrapConditionExpr(expr);
+    while (const auto *uo = llvm::dyn_cast_or_null<clang::UnaryOperator>(e)) {
+      if (uo->getOpcode() != clang::UO_LNot)
+        break;
+      polarity = !polarity;
+      e = unwrapConditionExpr(uo->getSubExpr());
+    }
+    if (!e)
+      return;
+    if (const auto *bo = llvm::dyn_cast<clang::BinaryOperator>(e)) {
+      if ((bo->getOpcode() == clang::BO_LAnd && polarity) ||
+          (bo->getOpcode() == clang::BO_LOr && !polarity)) {
+        collectActiveBooleanAtoms(bo->getLHS(), polarity, out, depth + 1);
+        collectActiveBooleanAtoms(bo->getRHS(), polarity, out, depth + 1);
+        return;
+      }
+    }
+    out.push_back({e, polarity});
+  }
+
   void applyEdge(FptrPathState &state,
                  const std::optional<FptrGuardEvidence> &evidence,
                  const CarrierSet &relevant,
@@ -1861,77 +1890,64 @@ private:
             withEvidence(std::move(target.guardAlternatives), *evidence);
     }
 
-    // D31(a) / B4 (C2, C13): null-test refinement on `cb`, `!cb`,
-    // `cb != NULL/0`, `cb == NULL/0`.  True (non-null) removes Null and marks
+    llvm::SmallVector<std::pair<const clang::Expr *, bool>, 4> activeAtoms;
+    collectActiveBooleanAtoms(evidence->condition, evidence->polarity,
+                              activeAtoms);
+
+    // D31(a) / B4 (C2, C13) / M2c: null-test refinement on `cb`, `!cb`,
+    // `cb != NULL/0`, `cb == NULL/0`, including guaranteed conjuncts of
+    // compound `&&`/`||` conditions.  True (non-null) removes Null and marks
     // Slot elements nonNullRefined; false (null) keeps only Null/Undef and
     // synthesizes Null for Param/Slot/Top carriers.  Never refines Undef.
-    if (auto nullTest = extractNullTest(evidence->condition,
-                                        evidence->polarity)) {
-      const clang::ValueDecl *testedCarrier = nullTest->first;
-      const bool isNonNull = nullTest->second;
-      if (testedCarrier && relevant.count(testedCarrier)) {
-        auto it = state.values.find(testedCarrier);
-        if (it != state.values.end()) {
-          if (isNonNull) {
-            it->second.erase(
-                llvm::remove_if(it->second,
-                                [](const FptrCFGTarget &target) {
-                                  return target.kind == FptrElementKind::Null;
-                                }),
-                it->second.end());
-            for (FptrCFGTarget &target : it->second)
-              if (target.kind == FptrElementKind::Slot)
-                target.nonNullRefined = true;
-          } else {
-            const bool hasNull = llvm::any_of(
-                it->second, [](const FptrCFGTarget &target) {
-                  return target.kind == FptrElementKind::Null;
-                });
-            const bool hasSymbolicOrTop = llvm::any_of(
-                it->second, [](const FptrCFGTarget &target) {
-                  return target.kind == FptrElementKind::Param ||
-                         target.kind == FptrElementKind::Slot ||
-                         target.kind == FptrElementKind::Top;
-                });
-            if (hasNull || hasSymbolicOrTop) {
+    for (const auto &atom : activeAtoms) {
+      if (auto nullTest = extractNullTest(atom.first, atom.second)) {
+        const clang::ValueDecl *testedCarrier = nullTest->first;
+        const bool isNonNull = nullTest->second;
+        if (testedCarrier && relevant.count(testedCarrier)) {
+          auto it = state.values.find(testedCarrier);
+          if (it != state.values.end()) {
+            if (isNonNull) {
               it->second.erase(
                   llvm::remove_if(it->second,
                                   [](const FptrCFGTarget &target) {
-                                    return target.kind != FptrElementKind::Null &&
-                                           target.kind != FptrElementKind::Undef;
+                                    return target.kind == FptrElementKind::Null;
                                   }),
                   it->second.end());
-              if (!hasNull)
-                it->second.push_back(makeElement(FptrElementKind::Null, "null",
-                                                 "", state.pathGuards));
+              for (FptrCFGTarget &target : it->second)
+                if (target.kind == FptrElementKind::Slot)
+                  target.nonNullRefined = true;
+            } else {
+              const bool hasNull = llvm::any_of(
+                  it->second, [](const FptrCFGTarget &target) {
+                    return target.kind == FptrElementKind::Null;
+                  });
+              const bool hasSymbolicOrTop = llvm::any_of(
+                  it->second, [](const FptrCFGTarget &target) {
+                    return target.kind == FptrElementKind::Param ||
+                           target.kind == FptrElementKind::Slot ||
+                           target.kind == FptrElementKind::Top;
+                  });
+              if (hasNull || hasSymbolicOrTop) {
+                it->second.erase(
+                    llvm::remove_if(it->second,
+                                    [](const FptrCFGTarget &target) {
+                                      return target.kind != FptrElementKind::Null &&
+                                             target.kind != FptrElementKind::Undef;
+                                    }),
+                    it->second.end());
+                if (!hasNull)
+                  it->second.push_back(makeElement(FptrElementKind::Null, "null",
+                                                   "", state.pathGuards));
+              }
             }
           }
         }
       }
     }
 
-    // F29 / B6: equality refinement on `cb == f` / `f == cb` (true edge) or
-    // `cb != f` (false edge), accepting `&f`, canonicalizing the carrier, and
-    // preserving any incoming Undef element.
-    const clang::Expr *eqExpr = unwrapConditionExpr(evidence->condition);
-    bool eqPolarity = evidence->polarity;
-    while (const auto *uo =
-               llvm::dyn_cast_or_null<clang::UnaryOperator>(eqExpr)) {
-      if (uo->getOpcode() != clang::UO_LNot)
-        break;
-      eqPolarity = !eqPolarity;
-      eqExpr = unwrapConditionExpr(uo->getSubExpr());
-    }
-    const auto *bo = llvm::dyn_cast_or_null<clang::BinaryOperator>(eqExpr);
-    if (!bo)
-      return;
-    const bool narrowsToFunction =
-        (bo->getOpcode() == clang::BO_EQ && eqPolarity) ||
-        (bo->getOpcode() == clang::BO_NE && !eqPolarity);
-    if (!narrowsToFunction)
-      return;
-    const clang::Expr *lhs = bo->getLHS()->IgnoreParenImpCasts();
-    const clang::Expr *rhs = bo->getRHS()->IgnoreParenImpCasts();
+    // F29 / B6 / M2c: equality refinement on `cb == f` / `f == cb` (true edge)
+    // or `cb != f` (false edge), accepting `&f`, canonicalizing the carrier,
+    // preserving any incoming Undef element, and checking compound conjuncts.
     auto functionSide = [](const clang::Expr *e) -> const clang::FunctionDecl * {
       e = fptrStripFunctionValueCasts(e);
       if (!e)
@@ -1944,30 +1960,59 @@ private:
       return dre ? llvm::dyn_cast<clang::FunctionDecl>(dre->getDecl())
                  : nullptr;
     };
-    const clang::FunctionDecl *fn = functionSide(lhs);
-    const clang::ValueDecl *carrier = carrierDeclFromExpr(rhs);
-    if (!fn) {
-      fn = functionSide(rhs);
-      carrier = carrierDeclFromExpr(lhs);
+    for (const auto &atom : activeAtoms) {
+      const auto *bo = llvm::dyn_cast_or_null<clang::BinaryOperator>(atom.first);
+      if (!bo)
+        continue;
+      const bool eqPolarity = atom.second;
+      const bool narrowsToFunction =
+          (bo->getOpcode() == clang::BO_EQ && eqPolarity) ||
+          (bo->getOpcode() == clang::BO_NE && !eqPolarity);
+      if (!narrowsToFunction)
+        continue;
+      const clang::Expr *lhs = bo->getLHS()->IgnoreParenImpCasts();
+      const clang::Expr *rhs = bo->getRHS()->IgnoreParenImpCasts();
+      const clang::FunctionDecl *fn = functionSide(lhs);
+      const clang::ValueDecl *carrier = carrierDeclFromExpr(rhs);
+      if (!fn) {
+        fn = functionSide(rhs);
+        carrier = carrierDeclFromExpr(lhs);
+      }
+      if (!fn || !carrier)
+        continue;
+      carrier = canonicalCarrier(carrier);
+      llvm::SmallVector<FptrCFGTarget, 4> preservedUndef;
+      auto curIt = state.values.find(carrier);
+      if (curIt != state.values.end()) {
+        for (const FptrCFGTarget &existing : curIt->second)
+          if (existing.kind == FptrElementKind::Undef)
+            preservedUndef.push_back(existing);
+      }
+      FptrCFGTarget narrowed;
+      narrowed.decl = fn;
+      narrowed.qualifiedName = qualifiedNameOf(fn);
+      narrowed.guardAlternatives = state.pathGuards;
+      state.values[carrier].clear();
+      for (FptrCFGTarget &u : preservedUndef)
+        state.values[carrier].push_back(std::move(u));
+      state.values[carrier].push_back(std::move(narrowed));
     }
-    if (!fn || !carrier)
-      return;
-    carrier = canonicalCarrier(carrier);
-    llvm::SmallVector<FptrCFGTarget, 4> preservedUndef;
-    auto curIt = state.values.find(carrier);
-    if (curIt != state.values.end()) {
-      for (const FptrCFGTarget &existing : curIt->second)
-        if (existing.kind == FptrElementKind::Undef)
-          preservedUndef.push_back(existing);
+  }
+
+  // M2c: in clang::CFG, short-circuit `&&`/`||` chains split into one block per
+  // operand; a downstream `BO_LAnd`/`BO_LOr` or `IfStmt` terminator carries the
+  // full compound expression even though the current block only evaluated its
+  // rightmost operand.  Walk down logical RHS leaves to get the exact atom
+  // tested at this block (stopping at unary `!` or non-logical expressions).
+  static const clang::Expr *
+  shortCircuitLeafCondition(const clang::Expr *expr) {
+    const clang::Expr *e = unwrapConditionExpr(expr);
+    while (const auto *bo = llvm::dyn_cast_or_null<clang::BinaryOperator>(e)) {
+      if (!bo->isLogicalOp())
+        break;
+      e = unwrapConditionExpr(bo->getRHS());
     }
-    FptrCFGTarget narrowed;
-    narrowed.decl = fn;
-    narrowed.qualifiedName = qualifiedNameOf(fn);
-    narrowed.guardAlternatives = state.pathGuards;
-    state.values[carrier].clear();
-    for (FptrCFGTarget &u : preservedUndef)
-      state.values[carrier].push_back(std::move(u));
-    state.values[carrier].push_back(std::move(narrowed));
+    return e;
   }
 
   std::optional<FptrGuardEvidence>
@@ -1992,11 +2037,23 @@ private:
     if (index > 1 && !switchEdge)
       return std::nullopt;
     if (terminator && llvm::isa<clang::IfStmt>(terminator)) {
-      const clang::Expr *condition =
-          llvm::dyn_cast_or_null<clang::Expr>(pred->getTerminatorCondition());
+      const clang::Expr *condition = shortCircuitLeafCondition(
+          llvm::dyn_cast_or_null<clang::Expr>(pred->getTerminatorCondition()));
       return condition ? std::optional<FptrGuardEvidence>(
                              FptrGuardEvidence{condition, index == 0})
                        : std::nullopt;
+    }
+    // M2c: short-circuit `&&` / `||` terminators label their LHS true (succ 0)
+    // and false (succ 1) edges so RHS calls/assignments inherit the exact LHS
+    // guard and null/equality refinement.
+    if (const auto *bo =
+            llvm::dyn_cast_or_null<clang::BinaryOperator>(terminator)) {
+      if (bo->isLogicalOp()) {
+        const clang::Expr *lhs = shortCircuitLeafCondition(bo->getLHS());
+        return lhs ? std::optional<FptrGuardEvidence>(
+                         FptrGuardEvidence{lhs, index == 0})
+                   : std::nullopt;
+      }
     }
     if (terminator && llvm::isa<clang::SwitchStmt>(terminator)) {
       const auto *cond = llvm::dyn_cast_or_null<clang::Expr>(
@@ -2053,51 +2110,10 @@ private:
     return std::nullopt; // loops and plain edges stay raw (M2a behavior)
   }
 
-  enum ControlKind {
-    CK_Goto = 1,
-    CK_Logical = 2,
-    CK_Switch = 4,
-    CK_Ternary = 8,
-    CK_Loop = 16,
-  };
-
-  static void collectControlKinds(const clang::Stmt *stmt, unsigned &mask) {
-    if (!stmt)
-      return;
-    if (llvm::isa<clang::GotoStmt>(stmt) ||
-        llvm::isa<clang::IndirectGotoStmt>(stmt))
-      mask |= CK_Goto;
-    else if (llvm::isa<clang::SwitchStmt>(stmt) ||
-             llvm::isa<clang::CaseStmt>(stmt) ||
-             llvm::isa<clang::DefaultStmt>(stmt))
-      mask |= CK_Switch;
-    else if (llvm::isa<clang::ConditionalOperator>(stmt) ||
-             llvm::isa<clang::BinaryConditionalOperator>(stmt))
-      mask |= CK_Ternary;
-    else if (llvm::isa<clang::ForStmt>(stmt) ||
-             llvm::isa<clang::WhileStmt>(stmt) ||
-             llvm::isa<clang::DoStmt>(stmt))
-      mask |= CK_Loop;
-    else if (const auto *bo = llvm::dyn_cast<clang::BinaryOperator>(stmt))
-      if (bo->isLogicalOp())
-        mask |= CK_Logical;
-    for (const clang::Stmt *child : stmt->children())
-      collectControlKinds(child, mask);
-  }
-
-  static bool hasUnsupportedControlFlow(const clang::Stmt *stmt) {
-    unsigned mask = 0;
-    collectControlKinds(stmt, mask);
-    if (mask & CK_Goto)
-      return true;
-    // Short-circuit guards already resolve through the AST path; changing that
-    // would move the F48 baseline.  Combined control flow is M2c.
-    if (mask & CK_Logical)
-      return true;
-    const bool loop = (mask & CK_Loop) != 0;
-    const bool select = (mask & (CK_Switch | CK_Ternary)) != 0;
-    return (loop && select) ||
-           ((mask & CK_Switch) && (mask & CK_Ternary));
+  // M2c: goto (including indirect goto), short-circuit `&&`/`||`, and combined
+  // loop/switch/ternary control flow are now solved directly on clang::CFG.
+  static bool hasUnsupportedControlFlow(const clang::Stmt * /*stmt*/) {
+    return false;
   }
 
   static void findBackEdges(
@@ -2826,10 +2842,19 @@ private:
         }
         applyEdge(next, evidence, relevantForEdge(block, succ, evidence),
                   calleeTernaryEdge);
-        if (backEdges.count({block, succ}))
+        if (backEdges.count({block, succ})) {
+          // M2c / Q3: guards gathered in a previous iteration are temporally
+          // stale after a back edge (e.g., `s = 1; continue;` in F51 or
+          // `r-- > 0; goto again;` in F50).  Reset to labelable `[]` so fresh
+          // assignments inside the next iteration still receive same-iteration
+          // guards (d6) while carried-over targets stay marked viaBackEdge.
+          next.pathGuards.assign(1, FptrGuardConjunction());
           for (auto &kv : next.values)
-            for (FptrCFGTarget &target : kv.second)
+            for (FptrCFGTarget &target : kv.second) {
               target.viaBackEdge = true;
+              target.guardAlternatives.assign(1, FptrGuardConjunction());
+            }
+        }
         if (mergeState(inState[succ], next, maxTargets, targetOverflow))
           enqueue(succ);
       }
@@ -3160,6 +3185,8 @@ inline void annotateDispatchCorrelation(
               site.targets.count(target.decl->getNameAsString()) != 0;
         if (!nameMatches)
           continue;
+        if (target.viaBackEdge)
+          continue;
         for (const FptrGuardConjunction &conjunction :
              target.guardAlternatives)
           for (const FptrGuardEvidence &evidence : conjunction)
@@ -3211,6 +3238,13 @@ inline bool fptrCFGSelectionGuardForTarget(
   for (const FptrCFGTarget &candidate : cfgEntry->targets) {
     if (candidate.decl != target)
       continue;
+    if (candidate.viaBackEdge) {
+      // M2c: a target carried across a loop/goto back edge is temporally
+      // selected across iterations, not mutually exclusively guarded by a
+      // single-iteration selector (F50, F51).
+      guardOut = std::nullopt;
+      return true;
+    }
     std::vector<std::string> alternatives;
     bool sawUnguarded = false;
     bool sawUnknown = false;
