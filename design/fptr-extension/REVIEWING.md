@@ -11,19 +11,21 @@
 ## Three commands
 
 ```bash
-(cd build && ctest -L fptr --output-on-failure)                        # every fixture still matches its pinned baseline
-python3 scripts/check_fptr_evidence.py --check expected --only F36 F08  # the PR's claimed fixtures now meet @expected
-python3 scripts/check_fptr_evidence.py --only F36 --show-observed       # see what one fixture produces
+ctest --test-dir build -L "smoke|contracts" -LE known-failing --output-on-failure
+python3 scripts/check_fptr_evidence.py --check baseline                # 82 fixtures, 92 subjects (X11 deferred to M8a)
+python3 scripts/check_fptr_evidence.py --check expected --only F50 F51 # claimed fixtures meet @expected
+python3 scripts/check_fptr_evidence.py --only F48 --show-observed      # inspect one fixture
 ```
 
 ## Red flags in a milestone PR
 
-- [ ] A fixture that is **not** in the claim list changed its `@baseline`.
+- [ ] A fixture that is **not** in the claim list changed its `@baseline` (or regressed from `expected-met` to `xfail`).
 - [ ] An `@expected` line was edited in the same commit as code. Expectations change only in their own commit, with a reason in REVIEW.md.
 - [ ] `CastHistoryVisitor.h` or `main.cpp` changed outside a seam listed in the task card, or beyond the diff budget.
 - [ ] A non-fptr state variable appears in the diff (`originState`, `valueFlows`, `aliasParentState`, …).
 - [ ] A new multi-target set is printed in a different order on a second run (D21).
-- [ ] The owner gate of the milestone is not met, for example M2 before D8 is accepted.
+- [ ] A JSON sidecar or `schemaVersion` changed without updating `schemas/`, `validate_paper_facts.py`, and all four `scripts/aggregate_*.py` consumers.
+- [ ] The owner gate of the milestone is not met (see [../next/fptr_remaining_milestones_plan.md](../next/fptr_remaining_milestones_plan.md)).
 - [ ] No dated entry in REVIEW.md, or no regenerated `evidence/evidence-table.md`.
 
 ## What a good milestone PR looks like
@@ -33,26 +35,28 @@ python3 scripts/check_fptr_evidence.py --only F36 --show-observed       # see wh
 - The evidence-table diff shows exactly the claimed rows changing.
 - REVIEW.md has an entry: what changed, any deviations, any new open question.
 
-## LLVM version (done 2026-11-25: LLVM 23.1.4)
+## LLVM version (verified on LLVM 23.1.4)
 
-The fptr baselines were verified on LLVM 23.1.4 with **zero drift** (56 fixtures, 65 subjects). The version is recorded in `examples/fptr-meta.info`. To build on LLVM 23 from a clean shell:
+The fptr baselines are pinned on LLVM 23.1.4 (recorded in `examples/fptr-meta.info`; currently 82 fixtures, 92 subjects, 49/92 met; `X11` deferred to `M8a`). To build on LLVM 23:
 
 ```bash
-unset C_INCLUDE_PATH CPLUS_INCLUDE_PATH     # these point at clang 18 headers and break LLVM 23
-L=/opt/llvm-23/bin
-rm -rf build/CMakeCache.txt build/CMakeFiles  # the compiler changes, so the cache must be fresh
-cmake -B build -S . -DCMAKE_BUILD_TYPE=Debug -DLLVM_DIR=$($L/llvm-config --cmakedir) \
-      -DClang_DIR=$($L/llvm-config --libdir)/cmake/clang \
-      -DCMAKE_C_COMPILER=$L/clang -DCMAKE_CXX_COMPILER=$L/clang++ -G Ninja && ninja -C build
-(cd build && ctest -L fptr --output-on-failure)
+rm -rf build/CMakeCache.txt build/CMakeFiles
+cmake -B build -S . -DCMAKE_BUILD_TYPE=Debug \
+  -DLLVM_DIR=/opt/llvm-23/lib/cmake/llvm \
+  -DClang_DIR=/opt/llvm-23/lib/cmake/clang \
+  -DCMAKE_C_COMPILER=/opt/llvm-23/bin/clang \
+  -DCMAKE_CXX_COMPILER=/opt/llvm-23/bin/clang++ \
+  -G Ninja
+ninja -C build
+python3 scripts/check_fptr_evidence.py --check baseline
 ```
 
-Pitfalls found while doing this. Each one is fixed or guarded in the repo:
+## Troubleshooting
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| `<cstdint>`: no member `int8_t` | the shell profile sets `C_INCLUDE_PATH`/`CPLUS_INCLUDE_PATH` to clang 18's builtin headers | unset them (in the profile, or per shell) |
-| undefined `std::string` symbols (`Ss`) at link time | CMake was configured while the variables above were set; LLVM's ABI probe failed and fell back to the old ABI | configure fresh with them unset |
+| `<cstdint>`: no member `int8_t` | shell profile exports `C_INCLUDE_PATH`/`CPLUS_INCLUDE_PATH` pointing at older clang builtin headers | run `unset C_INCLUDE_PATH CPLUS_INCLUDE_PATH` and reconfigure |
+| undefined `std::string` symbols (`Ss`) at link time | CMake configured while stale `C_INCLUDE_PATH`/`CPLUS_INCLUDE_PATH` were set | run `unset C_INCLUDE_PATH CPLUS_INCLUDE_PATH && rm -rf build/CMakeCache.txt build/CMakeFiles` and reconfigure |
 | `getBreakLoc`/`getContinueLoc` missing | removed from newer Clang | `getBeginLoc()`, same location, works on 18 and 23 (`CastHistoryVisitor.h` `VisitBreakStmt`/`VisitContinueStmt`, not a seam: build fix only) |
 | undefined `typeinfo for llvm::cl::GenericOptionValue` | LLVM 23 is built `-fno-rtti`; Ubuntu LLVM 18 is built with RTTI | `CMakeLists.txt` follows `LLVM_ENABLE_RTTI` |
 | `'stddef.h' file not found` when analysing C | LibTooling looks for builtin headers next to `build/cast-history-tool` | the tool defaults to `-resource-dir=${LLVM_LIBRARY_DIR}/clang/<major>` (`CAST_HISTORY_DEFAULT_RESOURCE_DIR`); an explicit `-resource-dir` still wins |

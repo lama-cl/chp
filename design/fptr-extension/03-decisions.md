@@ -17,18 +17,18 @@ Status values:
 | D8 | Guard policy: a selector visible at the call → guarded; temporal selection → unguarded | Superseded by D30 |
 | D9 | Callback–context binding is reduced to existing higher-order `$k.$i` summaries when same-instance storage can be shown | Proposed |
 | D10 | Evidence first: fixtures with pinned baselines before code; markers are the single source of truth | Accepted (owner) |
-| D11 | Target-set cap K = 16; L2 off by default (flag), capped at 8 | Proposed |
+| D11 | Target-set cap (`--fptr-cfg-max-targets`, default 64 in CFG solver); L2 off by default (flag), capped at 8 | Proposed (L2 part) |
 | D12 | Facet distinguishes `unresolved` / `external-*` / `parametric` and records `indirectHistoryComposition`; `callbackMediation` is unchanged | Accepted (owner, amended 2026-11-25) |
 | D13 | Fixture conventions: `examples/fptr-NN-*.c` (Fnn), `test_projects/projects/p1NN_fptr_xtu_*` (Xnn), one fact each | Accepted (owner directive) |
 | D14 | L1 pre-pass runs before function traversal (order independence) | Accepted (derived from D2/D3) |
 | D15 | Loops use pre-scan widening, not body re-traversal | Superseded by D24 |
-| D16 | New data model lives in `FptrResolution.h`, not in `CastHistoryVisitor.h` | Proposed |
+| D16 | New data model and CFG solver live in `FptrResolution.h`, not in `CastHistoryVisitor.h` | Accepted (implemented M1+) |
 | D7′ | Record slots keyed by the **outermost record visible in the access path**; cast reads union prefix-compatible slots or give ⊤ (supersedes D7) | Proposed (round 2) |
-| D17 | Seam architecture: backbone changes only at seams S1–S8 ([06-backbone-contract.md](06-backbone-contract.md)) | Proposed (round 2); the owner asked to preserve the backbone |
-| D18 | L0 tri-state `known / killed-unknown / no-info`; L1 is consulted only on `no-info` | Proposed (round 2) |
-| D19 | Gate hardening: probes in `examples/probes/`, strict fixture discovery, ctest label `fptr`, LLVM pin in `examples/fptr-meta.info`, fptr fixtures added to the `regress.py` set at M1 | Accepted (owner) for the probe move; the rest Proposed |
-| D20 | Split M3 → M3a/b/c and M8 → M8a–d; each milestone carries an owner gate | Proposed (round 2) |
-| D21 | Target sets have a deterministic order (lookup key, then source location) | Proposed (round 2) |
+| D17 | Seam architecture: backbone changes only at seams S1, S6, S8, S9 ([06-backbone-contract.md](06-backbone-contract.md)) | Accepted (owner strict-seam ruling, 2026-11-26) |
+| D18 | L0 tri-state `known / killed-unknown / no-info`; L1 is consulted only on `no-info` | Superseded by D31 |
+| D19 | Gate hardening: probes in `examples/probes/`, strict fixture discovery, ctest label `fptr`, LLVM 23 pin in `examples/fptr-meta.info`; `regress.py` inclusion deferred to M9 | Accepted (except `regress.py` inclusion, open for M9) |
+| D20 | Split M3 → M3a/b/c and M8 → M8a–d; each milestone carries an owner gate | Accepted (active process since M0.5) |
+| D21 | Target sets and `targetGuards` have a deterministic order (lookup key / name, then source location) | Accepted (implemented M2+) |
 | D22 | Cross-TU L1 slot solving runs in C++ during import rounds (next to the cross-TU two-phase solve), not as the first solver in `build_summary_index.py` | Resolved by D27 |
 | D23 | Early exits: for fptr state, a branch ending in `return`/`break`/`continue` contributes nothing to the join (M2, seam S5); a full CFG stays option (c) | Superseded by D24 |
 | D24 | CFG-based fptr solver (`clang::CFG`, TU pre-pass) supersedes the AST patches S2–S5, D15 prescan and D23; fptr only (D4) | Accepted (owner, round 4, 2026-11-25) |
@@ -38,6 +38,8 @@ Status values:
 | D28 | No-CFG fallback to the AST L0 maps plus `--fptr-cfg-crosscheck` | Proposed (round 4) |
 | D29 | fn-type casts get a cast history: `fnptr-transport` (no flag), `fnptr-param-variance` (flag, `ubKind=param-type-incompatible`), `fnptr-incompatible` (flag, `ubKind=signature-incompatible`) | Accepted (owner, round 4) |
 | D30 | Dispatch correlation replaces the D8 guard policy: `single-view` / `object-correlated` / `per-iteration-subject` / `unrelated` decide the category | Accepted (owner, round 4) |
+| D31 | Separate `undef` and `null` from `⊤(reason)`; entry seeding (`Param`/`Slot`); null refinement; control-dependence relevance; configurable guard/target caps + `[*]` widening; `indirectCallUndef`/`indirectCallUndefKind` | Accepted (owner, round 5, 2026-11-27) |
+| D32 | Call-site path-condition guard semantics: idempotent labelable complement collapse, structural `conjoinGuardLists`, `Q3` loop-header/back-edge guard reset, truth-table partition oracle, per-target `targetGuards`, and `X11` deferral to M8a | Accepted (owner, M2 review C/D & M2c, 2026-12-02 – 2026-12-03) |
 
 ---
 
@@ -244,3 +246,13 @@ Status values:
   - `ubKind` stays signature-only; a site can have both.
   - Checker keys are `undeffptrcall` and `undeffptrkind`. Fixtures: F58, F59, F60, F67, F68.
 - **Supersedes** the per-path `incomplete` flag (review item 2 fix, M2b) with per-carrier `⊤(unsupported-rhs)`.
+
+### D32: Call-site path-condition guard algebra, back-edge reset, `targetGuards`, and `X11` deferral (Accepted, 2026-12-02 – 2026-12-03)
+- **Path-condition semantics.** Guard alternatives record the condition under which a specific target reaches an indirect call site.
+  1. **Exact complement collapse:** `[X ∧ g] ∨ [X ∧ !(g)] → [X]`; an empty collapse returns the unrefined, labelable empty conjunction `[]` (never a sticky absorbed sentinel), so later branches and loop-body `if/else` still label it (`F36`, `C14`, `d1`, `d6`).
+  2. **Structural composition (`conjoinGuardLists`):** carrier copies (`cb2 = cb`) and nested/guarded ternaries conjoin source guards with copy-site / enclosing path conditions, dropping same-point contradictory conjunctions and widening to `[*]` past `--fptr-cfg-max-guard-alternatives`.
+  3. **Loop-header & back-edge rule (`Q3` / M2c):** loop-header conditions (`i < n`) never label targets. Crossing a CFG back edge resets `pathGuards` and carried-over `target.guardAlternatives` to `{[]}` and marks `viaBackEdge = true`; a `viaBackEdge` target reports unguarded (`[always]`) and is never used as `object-correlated` evidence (`F50`, `F51`), while fresh assignments inside the loop body keep `viaBackEdge = false` and retain same-iteration guards (`d6`).
+  4. **Short-circuit `&&`/`||` leaves (M2c):** `BO_LAnd`/`BO_LOr` and `IfStmt` CFG terminators extract the rightmost logical operand tested at that CFG block (`shortCircuitLeafCondition`), producing exact disjoint partitions (`(a) && (b)` vs `!(a) || (a && !(b))`), while `applyEdge` decomposes guaranteed conjuncts for null and equality refinement.
+  5. **Truth-table partition oracle:** non-`[*]`, non-back-edge multi-target sites are checked in smoke tests for pairwise disjointness and completeness over all $2^k$ condition assignments.
+- **Per-target guard metadata (`targetGuards`).** Paper facts schema v11 emits deterministic `targetGuards: [{name, guarded, guards}]` on every `indirectCallResolution.sites[]` entry, aligned across `schemas/cast-paper-facts.schema.json`, `validate_paper_facts.py`, and all four `scripts/aggregate_*.py` consumers.
+- **`X11` deferral.** `X11` (`p142_fptr_xtu_switch_select_unsound`) remains intentionally deferred to `M8a` under the 2026-11-26 strict-seam ruling rather than modifying cross-TU import guard handling out-of-seam.

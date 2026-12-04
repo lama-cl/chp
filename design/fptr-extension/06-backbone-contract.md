@@ -1,17 +1,20 @@
 # 06 — Backbone contract (for implementers and reviewers)
 
-Decision **D17** (Proposed): the fptr extension is built *beside* the existing `CastHistoryVisitor` and connected to it only at the **seams** listed below. This page is the contract every milestone PR is checked against.
+Decision **D17** (Accepted, owner strict-seam ruling 2026-11-26): the fptr extension is built *beside* the existing `CastHistoryVisitor` and connected to it only at the **seams** listed below. This page is the contract every milestone PR is checked against.
 
 ## 1. Invariants (must hold after every milestone)
 
-0. **Round 4:** no semantic edit to existing visitor code. All fptr flow logic lives in the CFG solver ([08](08-cfg-fptr-resolution.md)); the visitor only consults its table (S6) and records edges (S9).
-
+0. **No semantic edit to existing visitor code.** All fptr flow logic lives in `FptrCFGSolver` ([08](08-cfg-fptr-resolution.md)); the visitor only consults its table (S6) and records edges (S9).
 1. **Traversal is unchanged.** Same nodes, same order, each node visited once. Every `Traverse*` override still delegates to `RecursiveASTVisitor<CastHistoryVisitor>::Traverse*` exactly as today.
-2. **Non-fptr state is untouched.** No change to the save/restore or merge of `valueFlows`, `originState`, `fieldOriginState`, `fieldValueFlows`, `aliasParentState`, `pointerStorageAliases`, `structPointerObjectAliases*` or `localValueSelfPath*` (`TraverseFunctionDecl :1850`, `TraverseIfStmt :3074`).
-3. **The transfer engine is untouched.** `VisitCallExpr` (`:5703`) and the C3c/C5/C6 composition paths (`applyImportedFunctionPointerTargetSummary :5198`, …) receive target sets; they do not learn how those sets were found.
-4. **The categories are untouched** (D1). `paperPrimaryCategory` (`:21200`) is not edited.
+2. **Non-fptr state is untouched.** No change to the save/restore or merge of `valueFlows`, `originState`, `fieldOriginState`, `fieldValueFlows`, `aliasParentState`, `pointerStorageAliases`, `structPointerObjectAliases*` or `localValueSelfPath*`.
+3. **The transfer engine is untouched.** `VisitCallExpr` and the C3c/C5/C6 composition paths receive target sets; they do not learn how those sets were found.
+4. **The categories are untouched** (D1). `paperPrimaryCategory` is not edited.
 5. **Text report.** The text report is byte-identical for every non-fptr example. For fptr fixtures it changes only in the sections an ADR names.
-6. **Existing containers stay.** `std::unordered_map`/`std::set` L0 maps stay as they are. New code uses LLVM containers (CLAUDE.md) and converts at the seam.
+6. **Existing containers stay.** `std::unordered_map`/`std::set` L0 maps stay as they are in `CastHistoryVisitor.h`. New code in `FptrResolution.h` uses LLVM containers (`SmallVector`, `DenseMap`, `DenseSet`) and sorts emitted outputs deterministically (**D21**).
+7. **S6 Authority Invariant.**
+   - *Modeled carriers* (`VarDecl` / `ParmVarDecl`) whose reaching definition contains `Top` or `Param` record `incomplete = true` in `FptrCFGEntry`, blocking stale AST `functionPointerTargets` specialization (`F43`, `F57`, `F61`).
+   - *Unmodeled callee AST forms* (`ArraySubscriptExpr` until M3b; non-array `MemberExpr` until M3c) **must not** emit entries into `FptrCFGTable` or `Top("unsupported-rhs")` into `callElements`, preserving seamless fallthrough to AST L0 `functionPointerFieldTargetSets` (`F25`, `F40`, `F41`).
+   - Recorded and dispatch-correlation callee keys normalize via `fptrPeelCallable` so `(*cb)(x)` and `cb(x)` behave identically.
 
 ## 2. Seams
 
@@ -19,24 +22,23 @@ Each seam is a small, named edit, at most about 15 lines unless the PR justifies
 
 | Seam | Anchor (grep) | Allowed change | Reviewer check | Milestone |
 |---|---|---|---|---|
-| **S1** pre-pass | `src/main.cpp`: `visitor.TraverseDecl(context.getTranslationUnitDecl())` | before that line: run `FptrCFGSolver` over the TU and hand the result table to the visitor (round 4: replaces `FptrSlotCollector`) | the solver records no cast observations and never mutates visitor state | M2a |
-| **S6** lookups | `resolveFunctionValueSet(`, `resolveFunctionValue(`, `functionPointerSelectionGuardForTarget(` | at the top of each: if the CFG table has an entry for this `Expr*`, return it (targets, or the guard evidence for a target); otherwise fall through to the existing AST code | fallthrough path byte-identical; F01–F41 controls unchanged | M2a |
-| **S8** report | `json::Object paperSubjectJson(` | add the `indirectCallResolution` key from `fptr.facetFor(entity)` | text report unchanged in M1 | M1 |
-
-| **S9** edges | next to `recordSameTUFieldFunctionPointerNamedCallEdges(` | additive recorder: a resolved local-variable or L1 fptr call appends a `NamedCallEdge` (with `layer`), so the existing Tarjan and two-phase solves see it (F27) | SCC report shows the recursive component; no change to SCC/fixpoint code | M4 |
+| **S1** pre-pass | `src/main.cpp`: `visitor.TraverseDecl(context.getTranslationUnitDecl())` | before that line: run `FptrCFGSolver` over the TU and hand the `FptrCFGTable` to the visitor | the solver records no cast observations and never mutates visitor state | M2a ✅ |
+| **S6** lookups | `resolveFunctionValueSet(`, `resolveFunctionValue(`, `functionPointerSelectionGuardForTarget(` | at the top of each: if `FptrCFGTable` has an entry for this `Expr*`, return it via `FptrResolution.h` helpers (`fptrCFGSelectionGuardForTarget`); otherwise fall through to the existing AST code | fallthrough path byte-identical; M1 controls (`F01`–`F41`) unchanged | M2a ✅ |
+| **S8** report | `json::Object paperSubjectJson(` | add `indirectCallResolution` via `buildIndirectCallResolutionFacet`, `annotateDispatchCorrelation`, `fptrCallbackFormalsClosed`, `indirectCallResolutionJson` | text report unchanged for non-fptr subjects | M1 ✅ / M2b ✅ |
+| **S9** edges | next to `recordSameTUFieldFunctionPointerNamedCallEdges(` | additive recorder: a resolved local-variable or L1 fptr call appends a `NamedCallEdge` (with `layer`), so the existing Tarjan and two-phase solves see it (`F27`, `F52`) | SCC report shows the recursive component; no change to SCC/fixpoint code | M4 |
 
 Seams S2–S5 and S7 (AST control-flow patches) were retired in round 4 (D24).
 
-The visitor also gains **one member**, `FptrResolution fptr;`, with its accessor. That does not count as a seam.
+The visitor also gains **one member**, `FptrCFGTable` / `fptr` accessor. That does not count as a seam. Current cumulative `CastHistoryVisitor.h` branch diff through M2c: **58 insertions** (well within the 120-line budget).
 
 ## 3. Where new code lives
 
 | File | Contents |
 |---|---|
-| `include/CastHistory/FptrResolution.h` | `SlotKey` (D7′ outermost-path keys), `TargetSet` (`⊥ / {..} ≤ K / ⊤(reason)`, stable order, D21), `L0Fact` tri-state (D18), `FptrSlotCollector`, `FptrFlowTracker`, `resolveSlot`, facet builder |
-| `include/CastHistory/LibraryCallbackModels.def` | LIB table (M7) |
-| `scripts/build_summary_index.py` | slot merge/solve (M8); additive keys only |
-| `schemas/*.json` | additive; `schemaVersion` bump recorded in REVIEW.md |
+| `include/CastHistory/FptrResolution.h` | `FptrCFGSolver`, `FptrCFGTable`, `FptrCFGEntry`/`FptrCFGTarget` (D31 lattice, deterministic ordering D21), guard algebra & `shortCircuitLeafCondition` (D32), `classifyFnTypeCast`/`fnTypeCastUbKindsWithCFG` (D29), `buildIndirectCallResolutionFacet`/`indirectCallResolutionJson` (D12/v11), `annotateDispatchCorrelation` (D30), S6/S8 helpers (`fptrCFGSelectionGuardForTarget`, `fptrCallbackFormalsClosed`); M3b/M3c `SlotKey` |
+| `include/CastHistory/LibraryCallbackModels.def` | LIB X-macro table (M7) |
+| `scripts/build_summary_index.py` | merge-only `fptrFacts` (M8, D27); additive keys only |
+| `schemas/*.json` + `scripts/validate_*.py` + `scripts/aggregate_*.py` | additive schema updates + strict validator & all 4 aggregator consumers kept in sync |
 
 ## 4. Diff budget per milestone (guideline)
 

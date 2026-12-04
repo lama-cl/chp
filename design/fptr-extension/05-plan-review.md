@@ -1,5 +1,7 @@
 # 05 — Plan review, round 2 (2026-11-25)
 
+> **Historical review archive (Round 2).** The AST-patch seams (`S2`–`S5`, `S7`), `D15` loop prescan, and `D23` early-exit rule discussed here were superseded in Round 4 by the CFG solver design in [08-cfg-fptr-resolution.md](08-cfg-fptr-resolution.md) (`D24`). Gate hardening (`M0.5`), LLVM 23 verification, `M1`, `M2a`–`M2c`, `D31`, and `M3a` have since landed; see [README.md](README.md) and [../next/fptr_remaining_milestones_plan.md](../next/fptr_remaining_milestones_plan.md) for current status.
+
 **Question:** is the incremental, gated plan in [04-implementation-plan.md](04-implementation-plan.md) solid enough to hand to agents milestone by milestone? Does it preserve the existing `CastHistoryVisitor` backbone?
 
 **Short answer:** the *direction* is solid, but the plan was **not yet safe to hand over**. Two measured soundness defects were missing, the gate itself was broken, and three design points would have produced wrong answers once implemented. All of these are now either fixed (gate), pinned as fixtures (F36–F43), or recorded as decisions to take (D7′, D17–D21). The backbone question is answered by an explicit contract: [06-backbone-contract.md](06-backbone-contract.md).

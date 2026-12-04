@@ -1,6 +1,6 @@
 # 08 — CFG-based function-pointer resolution
 
-Status: **accepted for M2a/M2b** (owner, 2026-11-25: D24, D25 and D30 accepted). D26–D28 remain proposed for the cross-TU milestones. Decisions D24–D30 in [03-decisions.md](03-decisions.md). It supersedes the AST-patch plan for M2: seams S2–S5, the D15 prescan and the D23 early-exit rule.
+Status: **implemented for M2a, M2b, M2c, D31, and M3a** (owner accepted `D24`, `D25`, `D29`, `D30`, `D31`, `D32`). `D26`–`D28` remain `Proposed` for M4 and M8 cross-TU milestones. Decisions are recorded in [03-decisions.md](03-decisions.md).
 
 **Owner's request:** add a CFG to support **loops > conditions > goto** and their combinations, use it for fptr resolution, and support recursion and cross-TU summary composition.
 
@@ -158,33 +158,15 @@ flowchart LR
   T2 -- "[!(b)]" --> J["cb(x): {use_int [!(a) || !(b)], use_dbl [(a) && (b)]}"]
 ```
 
-- `if` and `?:` produce true/false edges labelled `[c]` and `[!(c)]`.
-  `&&`/`||` short-circuit labels are deferred to M2c (review item 9); until then
-  a function containing them uses the AST L0 path rather than claiming an
-  incomplete CFG result.
-- `switch` produces case edges labelled `[k == c]` (GNU ranges use
-  `[(k >= lo && k <= hi)]`), and the default edge gets the negated disjunction.
-  A default-only switch has no guard. Fallthrough inherits its origin guard,
-  including a `default:` origin (review item 4, F47).
-- `goto` and `break`/`continue` produce unlabelled edges.
-- **Mixed guarded/unguarded alternatives (review item 3).** If a target has
-  any unguarded path (an empty conjunction), the guard lookup reports no guard
-  for that target; the unguarded alternative wins and the target prints
-  `[always]`. Only the CFG entry block is seeded with an empty conjunction, so
-  joins do not inject a spurious unguarded alternative. The smoke test
-  `tests/fptr_m2_review_fixes_smoke.py` covers this case.
+- `if`, `?:`, and short-circuit `&&`/`||` produce true/false edges labelled `[c]` and `[!(c)]`. For `BO_LAnd`/`BO_LOr` and `IfStmt` terminators over compound logical chains, `shortCircuitLeafCondition` extracts the rightmost logical operand tested at that CFG block (M2c, `D32`), producing exact disjoint partitions (`(a) && (b)` vs `!(a) || (a && !(b))`, `F48`).
+- `switch` produces case edges labelled `[k == c]` (GNU ranges use `[(k >= lo && k <= hi)]`), and the default edge gets the negated disjunction. A default-only switch has no guard. Fallthrough inherits its origin guard, including a `default:` origin (`F47`).
+- `goto` (including computed `goto *p` via Clang's indirect-goto dispatch block) and `break`/`continue` produce unlabelled edges (`F49`, `F50`, `F51`).
+- **Complement collapse & mixed guards (`D32`).** `[X ∧ g] ∨ [X ∧ !(g)] → [X]`; an empty collapse or unguarded join returns the labelable empty conjunction `[]` (never a sticky absorbed sentinel), so later branches and loop-body `if/else` still label it (`F36`, `d1`, `d6`). At guard rendering, any empty conjunction prints `[always]`. Only the CFG entry block and back-edge resets seed `[]`.
+- **Back-edge guard reset (`Q3` / `D32`).** Loop-header conditions never label targets. Crossing a CFG back edge resets `next.pathGuards` and carried-over `target.guardAlternatives` to `{[]}` and marks `viaBackEdge = true`; a `viaBackEdge` target renders unguarded (`[always]`) and is never used as `object-correlated` evidence (`F50`, `F51`), while fresh assignments inside the loop body keep `viaBackEdge = false` and retain same-iteration guards (`d6`).
+- **Relevance (`D31.b`).** An edge's evidence is added to a pointer's values only when an assignment to that pointer, or a refinement test on it, is control dependent on the edge's branch (`clang::CFGPostDomTree`). Branches that do not involve the pointer leave its guards unchanged (`F67`).
+- **Case-set guards.** Case labels that lead to the same element are grouped as `[k ∈ {1, 2, 3}]`, giving one alternative per arm rather than one per label.
 
-- **Relevance (D31.b).** An edge's evidence is added to a pointer's values
-  only when an assignment to that pointer, or a refinement test on it, is
-  control dependent on the edge's branch (`clang::CFGPostDomTree`). Branches
-  that do not involve the pointer leave its guards unchanged, so
-  `switch (k) { /* no assignment */ } if (ready) h = f;` gives
-  `{[ready] f, [!(ready)] undef}` (F67).
-- **Case-set guards.** Case labels that lead to the same element are grouped
-  as `[k ∈ {1, 2, 3}]`, giving one alternative per arm rather than one per
-  label.
-
-Guards are **evidence, not the classifier** (§6). They show *how* a target was selected, and `dispatchCorrelation` uses them.
+Guards are **evidence, not the classifier** (§6). Non-`[*]`, non-back-edge multi-target sites are checked in smoke tests by a truth-table partition oracle (pairwise disjointness + completeness over all $2^k$ assignments).
 
 ### 3.4 Loops (priority 1)
 
@@ -198,27 +180,15 @@ Guards are **evidence, not the classifier** (§6). They show *how* a target was 
 
 ### 3.5 Conditions (priority 2) and goto (priority 3)
 
-- **Conditions.** `if`/`switch` (including fallthrough) and `?:` (including nested ternaries, copied carriers, and ternary callees under enclosing `if`s via structural `conjoinGuardLists`) are implemented in M2b. `&&`/`||` short-circuit labels are deferred to M2c; those functions keep the AST L0 path. Equality refinement `cb == f` / `f == cb` (true edge) and `cb != f` (false edge) canonicalizes the carrier, accepts `&f`, narrows to `{f}` while preserving any incoming `undef`, and keeps all incoming elements including `Param`/`Slot`/`⊤` on the non-matching edge (F29, F57). Null tests (`if (cb)`, `!cb`, `cb != NULL/0`, `cb == NULL/0`) remove `null` and mark `Slot` elements `nonNullRefined` on the non-null edge (F60), and keep only `null`/`undef` while synthesizing `null` for `Param`/`Slot`/`⊤` carriers on the null edge; `undef` is never refined. Unmodeled storage callees (`MemberExpr` / `ArraySubscriptExpr`) skip emitting authoritative CFG entries until M3b/M3c so S6/S8 fall through to AST L0 `functionPointerFieldTargetSets` (F25, F40, F41), while `(*cb)(x)` keys normalize via `fptrPeelCallable`. Call-site spans use `getSpellingLoc` so macro-expanded indirect calls retain D31 evidence.
-- **goto.** Forward gotos (the cleanup idiom, F49), backward gotos (retry, F50) and irreducible regions are all just edges. Computed `goto *p` uses clang's indirect-goto block, which has an edge to every address-taken label (sound).
+- **Conditions (M2b + M2c ✅).** `if`/`switch` (including fallthrough), `?:` (nested, copied carriers, guarded ternary callees via `conjoinGuardLists`), and short-circuit `&&`/`||` (`shortCircuitLeafCondition` + recursive compound boolean refinement in `applyEdge`) are all solved on the CFG. Equality refinement (`cb == f` / `!(cb != f)`) canonicalizes the carrier, accepts `&f`, narrows to `{f}` while preserving `undef`, and keeps residual `Param`/`Slot`/`⊤` on the non-matching edge (`F29`, `F57`). Null tests (`if (cb)`, `!cb`, `cb != NULL/0`, `cb == NULL/0`, and guaranteed conjuncts like `if (cb && flag)` or `if (!cb || cb(x))`) remove `null` and mark `Slot` elements `nonNullRefined` on the non-null edge (`F60`), and synthesize `null` on the null edge for `Param`/`Slot`/`⊤` carriers; `undef` is never refined. Unmodeled storage callees (`MemberExpr` / `ArraySubscriptExpr`) skip emitting authoritative CFG entries until M3b/M3c so S6/S8 fall through cleanly to AST L0 (`F25`, `F40`, `F41`), while `(*cb)(x)` keys normalize via `fptrPeelCallable`. Call-site spans use `getSpellingLoc` so macro-expanded calls retain D31 evidence.
+- **goto & combinations (M2c ✅).** Forward gotos (`F49`), backward gotos (`F50`), irreducible loops (`N10`), computed `goto *p` (`IndirectGotoStmt`), and combined loop/switch/ternary control flow (`F51`) are all solved directly on `clang::CFG`, with back-edge guard reset (`D32`) preventing stale cross-iteration guards.
 
 ### 3.6 Termination
 
-- The worklist runs in reverse post-order. Its cap is `MaxNamedCallSummaryIters (16) × #blocks` transfer executions, the engine's convention ([07 §3](07-existing-engine.md#3-inter-procedural-sccs-and-fixpoints)).
-- The lattice has finite height (K, the guard cap, ⊤), so the cap is a safety net, not the argument.
-- On the cap, values at the affected calls become `⊤(cap)`, so the result is `unresolved`, plus an `Approximated` feature.
-- The termination reason (`quiescent | capped`) is reported in text **and** JSON (lesson G6). The facet gains `fixpoint`. A capped function or target overflow marks that function `Approximated`, so S6 falls back to AST L0 rather than recording a partial authoritative set.
-- `fixpoint` is per subject (review item 7): the cap is stored by `FunctionDecl` and the S8 facet uses its enclosing function. The TU-wide reason remains only for the opt-in S1 `--analysis-progress` diagnostic.
-- An RHS/callee form the solver cannot fully resolve (for example `*pp`, a field, a subscript, or a call-returned function pointer) marks the path incomplete (review item 2). A call reached from that path does not produce an authoritative partial entry; S6 falls back. `&f` is resolved directly.
-  - **Superseded by review r2 item 4 / D31.** The per-path sticky flag
-    becomes a per-carrier `⊤(unsupported-rhs)` element. It affects only calls
-    through that carrier, and a later strong update clears it. `capped`
-    is kept for real cap and budget exhaustion, so `fixpoint` names the true
-    reason.
-  - **Caps (D31.c).** The guard-alternative cap is configurable
-    (`--fptr-cfg-max-guard-alternatives`), and its default is measured on
-    bench after the relevance rule is in. On overflow the guard widens to
-    `[*]` (some path, guard unknown; may, not `[]`). Target overflow adds
-    `⊤(overflow)` to that carrier only. Neither drops alternatives silently.
+- The worklist runs in reverse post-order, capped at `16 × #blocks` transfer executions (matching `MaxNamedCallSummaryIters`, [07 §3](07-existing-engine.md#3-inter-procedural-sccs-and-fixpoints)).
+- On worklist cap or target overflow (`--fptr-cfg-max-targets`, default `64`), the function is marked `capped` and `Approximated`, and S6 falls back to AST L0 rather than emitting a partial authoritative set. `fixpoint` (`quiescent | capped`) is reported per subject in JSON; the TU-wide diagnostic stays opt-in under `--analysis-progress`.
+- On guard-alternative overflow (`--fptr-cfg-max-guard-alternatives`, default `64`, D31.c), the guard widens to `[*]` (some path, guard unknown; may, not `[]`) and marks the function `Approximated` without discarding its CFG entry or dropping targets.
+- Unsupported RHS forms on modeled carriers record per-carrier `⊤(unsupported-rhs)` (D31, superseding the old per-path `incomplete` flag); a later strong update clears `⊤`.
 
 ## 4. Recursion
 

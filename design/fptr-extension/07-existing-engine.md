@@ -1,6 +1,6 @@
 # 07 — The existing engine: control flow, SCCs, fixpoints
 
-What the analyzer on `main` (= `codex/main`, `1e0a393e`) actually does, checked against the code on 2026-11-25 (review round 3). Earlier documents described control flow loosely ("walks the AST once", "no CFG"); this page is the precise reference. Implementers should read it before touching seams S2–S7 or S9.
+What the backbone analyzer on `main` (= `codex/main`, `1e0a393e`) does, checked against the code on 2026-11-25 (review round 3). Implementers should read it before touching seams `S1`, `S6`, `S8`, or `S9`.
 
 Anchors are greppable function names in `include/CastHistory/CastHistoryVisitor.h` (V) unless a path is given. Line numbers drift; names do not.
 
@@ -91,12 +91,10 @@ Today the variable case still gets the right type, because the composition path 
 
 ## 5. What the fptr extension reuses vs adds
 
-> **Round 4:** the intra-procedural rows are now served by the CFG solver in [08](08-cfg-fptr-resolution.md); the inter-procedural reuse below stands.
-
 | Need | Reuse | Add |
 |---|---|---|
-| recursion through resolved targets (F27, F17) | Tarjan (both), two-phase solves, caps, membership, widening | **S9:** record `namedCallEdges` for resolved variable and L1 targets, mirroring the field recorder (additive) |
-| switch/loop/early-exit soundness for fptr state | `TraverseIfStmt` snapshot/merge pattern, guard stack | S2–S5 hooks (fptr-only), D23 early exits; option (c) CFG remains the fallback |
-| loop-carried fptr (F17) and prescan | the cap convention (`MaxNamedCallSummaryIters`), termination-reason pattern | its own bounded iteration, reported in text **and** JSON, `Approximated` on cap |
-| cross-TU slot solving | import rounds, index edges, `tarjan_scc` | D22: where the slot solve runs (C++ in import rounds, or the first solver in the Python index) |
-| facet honesty when a cap was hit | termination reasons | implemented (M2b/v11): per-subject facet `fixpoint: quiescent | capped` |
+| recursion through resolved targets (F27, F52, F17) | Tarjan (both), two-phase solves, caps, membership, widening | **S9 (M4):** record `namedCallEdges` for resolved variable and L1 targets, mirroring the field recorder (additive) |
+| intra-procedural fptr flow (loops, conditions, goto, D31) | AST L0 fallback only when `buildCFG` fails | **S1/S6 (M2a–M2c ✅):** `FptrCFGSolver` on `clang::CFG` ([08](08-cfg-fptr-resolution.md)) |
+| inter-procedural fptr summaries (F11, F12, F17) | the cap convention (`MaxNamedCallSummaryIters = 16`), termination-reason pattern | bounded TU SCC fixpoint in `FptrCFGSolver` (M4, D26), reported in text **and** JSON |
+| cross-TU slot/summary solving (M8) | import rounds, index edges, `tarjan_scc` | merge-only `fptrFacts` in `build_summary_index.py` + C++ import-round solve (D27) |
+| facet honesty when a cap was hit | termination reasons | implemented (M2b/v11 ✅): per-subject facet `fixpoint: quiescent \| capped` |

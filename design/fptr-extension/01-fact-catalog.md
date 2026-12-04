@@ -100,42 +100,42 @@ Each **fact** is one thing the analyzer must know or do so that a `void*` reachi
 
 ## F2. Review round 2 additions (2026-11-25)
 
-These came from the owner's probes (originals kept byte-identical in [`examples/probes/`](../../examples/probes/README.md)) and from the plan review ([05-plan-review.md](05-plan-review.md)). "Control" means the category and types are already right today; only the `resolution` facet is missing, so M1 claims them.
+These came from the owner's probes (originals kept byte-identical in [`examples/probes/`](../../examples/probes/README.md)) and from the plan review ([05-plan-review.md](05-plan-review.md)).
 
-| ID | Fact | Fixture | Layer / milestone | Today |
+| ID | Fact | Fixture | Layer / milestone | Status |
 |---|---|---|---|---|
-| F36 | one-armed `if` after a multi-target merge drops earlier targets (**unsound today**) | `fptr-36-one-armed-if-after-merge-unsound.c` | L0, M2 (seam S5) | ⚠️ `long*` only |
-| F37 | fptr in a nested record shared by two outer records, installed and called in different functions | `fptr-37-nested-record-slot-cross-function.c` | L1 record slot, M3c, **D7′** | ❌ Opaque |
+| F36 | one-armed `if` after a multi-target merge drops earlier targets | `fptr-36-one-armed-if-after-merge-unsound.c` | L0, M2a/M2b | ✅ `Guarded`, `double*,int*,long*` |
+| F37 | fptr in a nested record shared by two outer records, installed and called in different functions | `fptr-37-nested-record-slot-cross-function.c` | L1 record slot, M3c, **D7′** | ❌ Opaque (M3c) |
 | F38 | local fptr strongly updated between two calls | `fptr-38-strong-update-between-calls.c` | L0 control, M1 | ✅ |
 | F39 | fptr reassigned between two higher-order calls; `hof::data` stays parametric | `fptr-39-hof-reassign-between-calls.c` | L0 + `$k.$i` control, M1 | ✅ |
 | F40 | nested ops record with two slots, two local instances | `fptr-40-nested-and-multi-slot-local.c` | L0 per-object overlay control, M1 | ✅ |
 | F41 | explicit dereference call `(*s.fn)(ctx)` on sibling record types | `fptr-41-deref-call-through-field.c` | resolver normalisation control, M1 | ✅ |
-| F42 | slot read through a cast to a layout-compatible base record | `fptr-42-base-prefix-cast-slot.c` | L1 soundness guard for D7′, M3c | ❌ Opaque (must become a sound set, or `unresolved`) |
-| F43 | global killed by an unknown store, in the same function (`run_local`) or in another one (`run`) | `fptr-43-global-killed-by-unknown-store.c` | L0 tri-state + L1 ⊤, M3a | `run_local` ✅ Opaque; `run` ⚠️ `int*` only (same defect as F35) |
+| F42 | slot read through a cast to a layout-compatible base record | `fptr-42-base-prefix-cast-slot.c` | L1 soundness guard for D7′, M3c | ❌ Opaque (M3c) |
+| F43 | global killed by an unknown store, in the same function (`run_local`) or in another one (`run`) | `fptr-43-global-killed-by-unknown-store.c` | L0/L1 `⊤`, M1 (`run_local`) + M3a (`run`) | ✅ `unresolved@-` (both subjects) |
 
 ### Round 3 addition (2026-11-25)
 
-| ID | Fact | Fixture | Layer / milestone | Today |
+| ID | Fact | Fixture | Layer / milestone | Status |
 |---|---|---|---|---|
-| F44 | a branch ending in `return` is still joined after the `if`, so an infeasible target reaches later calls | `fptr-44-early-return-merge-imprecise.c` | CF early exit, M2 if D23 is accepted | ❌ `UnguardedMultiTarget`, `double*,int*` (should be `int*`) |
+| F44 | a branch ending in `return` must not join into later calls | `fptr-44-early-return-merge-imprecise.c` | CFG early exit, M2a | ✅ `Monomorphic`, `int*`, `exact@L0` |
 
 ### Round 4 additions (2026-11-25): CFG evidence, see [08](08-cfg-fptr-resolution.md)
 
-| ID | Fact | Fixture | Milestone | Today (measured) |
+| ID | Fact | Fixture | Milestone | Status |
 |---|---|---|---|---|
-| F45 | loop exits only via `break` after a reassignment | `fptr-45-loop-exit-only-via-break.c` | M2a | imprecise set (should be exact `g`) |
-| F46 | do-while (≥1 iteration) vs while (0 iterations possible) | `fptr-46-do-while-vs-while.c` | M2a | `run_do` ✅; `run_while` ⚠️ exact `double*` |
-| F47 | switch fallthrough into the call | `fptr-47-switch-fallthrough.c` | M2b | ⚠️ exact `double*` |
-| F48 | `&&` guard on the assignment | `fptr-48-short-circuit-guard.c` | M2b | set ✅ by accident (no conjunction guard) |
-| F49 | forward goto cleanup | `fptr-49-goto-cleanup.c` | M2c (control) | set ✅ by accident |
-| F50 | backward goto retry loop | `fptr-50-goto-retry-loop.c` | M2c | ⚠️ exact `int*` |
-| F51 | dispatch loop with switch, continue, break, return | `fptr-51-dispatch-loop-switch.c` | M2c | ⚠️ exact `double*` |
-| F52 | recursion through a local fptr variable | `fptr-52-recursion-through-local-fptr.c` | M4 | types right, `unresolved`, no SCC edge |
+| F45 | loop exits only via `break` after a reassignment | `fptr-45-loop-exit-only-via-break.c` | M2a | ✅ `exact@L0`, `double*` |
+| F46 | do-while (≥1 iteration) vs while (0 iterations possible) | `fptr-46-do-while-vs-while.c` | M2a | ✅ `run_do` `exact@L0`, `run_while` `set@L0` |
+| F47 | switch fallthrough into the call | `fptr-47-switch-fallthrough.c` | M2b | ✅ `set@L0`, `double*,int*` |
+| F48 | `&&` guard on the assignment | `fptr-48-short-circuit-guard.c` | M2c (control; review pending) | ✅ `set@L0` (M2c improves to `Guarded` with `(a) && (b)`) |
+| F49 | forward goto cleanup | `fptr-49-goto-cleanup.c` | M2c (control; review pending) | ✅ `set@L0` (M2c improves to `Guarded` with `(err)` / `!(err)`) |
+| F50 | backward goto retry loop | `fptr-50-goto-retry-loop.c` | M2c | ✅ `Unguarded`, `set@L0`, `unrelated` |
+| F51 | dispatch loop with switch, continue, break, return | `fptr-51-dispatch-loop-switch.c` | M2c | ✅ `Unguarded`, `set@L0`, `unrelated` |
+| F52 | recursion through a local fptr variable | `fptr-52-recursion-through-local-fptr.c` | M4 | ❌ `unresolved@-`, no SCC edge (M4) |
 | F53 | fn-pointer transport round trip (`void(*)(void)`) | `fptr-53-fnptr-transport-roundtrip.c` | M1 (control) | ✅ |
-| F54 | table dispatch selected by the object (`tbl[o->kind]`) | `fptr-54-object-correlated-table.c` | M3b | ❌ unresolved |
-| F55 | table dispatch with an unrelated selector | `fptr-55-unrelated-table-selector.c` | M3b | ❌ unresolved |
-| F56 | arity-mismatching fn-type cast | `fptr-56-fnptr-arity-mismatch.c` | M2b | ❌ not flagged |
-| X14 | a.c `lookup` returns via switch; b.c calls `lookup(i)(x)` in a loop | `p145_fptr_xtu_switch_return_in_loop` | M8c | ❌ unresolved |
+| F54 | table dispatch selected by the object (`tbl[o->kind]`) | `fptr-54-object-correlated-table.c` | M3b | ❌ unresolved (M3b) |
+| F55 | table dispatch with an unrelated selector | `fptr-55-unrelated-table-selector.c` | M3b | ❌ unresolved (M3b) |
+| F56 | arity-mismatching fn-type cast | `fptr-56-fnptr-arity-mismatch.c` | M2b | ✅ `sigmismatch=true`, `signature-incompatible` |
+| X14 | a.c `lookup` returns via switch; b.c calls `lookup(i)(x)` in a loop | `p145_fptr_xtu_switch_return_in_loop` | M8c | ❌ unresolved (M8c) |
 
 ### Review r2 / D31 additions (2026-11-26 – 2026-12-02)
 

@@ -1,5 +1,7 @@
 # 00 — Why function pointers limit void-pointer classification
 
+> **Historical baseline document (M0–Round 4, pre-implementation).** The "Today" tables below record the pre-extension baseline measured on commit `875f9a54` before M1/M2/D31/M3a landed. For current branch progress (49/92 subjects met, M2a–M2c/D31/M3a done), see [README.md](README.md) and [evidence/evidence-table.md](evidence/evidence-table.md).
+
 **Question 0:** what makes function pointers (fptrs) hard for the cast-history analyzer, so that pointers involved with them are not classified reliably?
 
 Everything in this document was measured on commit `875f9a54` (LLVM 18.1.3 build), before any analyzer change. Every claim is pinned by a fixture. Re-check with:

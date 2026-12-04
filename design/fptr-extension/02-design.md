@@ -1,7 +1,7 @@
 # 02 — fptr extension design
 
-Status: **proposed** — the decisions accepted by the project owner are marked in [03-decisions.md](03-decisions.md).
-Scope: how the cast-history analyzer finds function-pointer targets and moves data-pointer evidence across indirect calls, within one TU and across TUs.
+Status: **active data-model & cross-TU specification** — accepted vs proposed decisions are tracked in [03-decisions.md](03-decisions.md). Intra-procedural CFG flow, D31 lattice, guards, and TU summaries are specified in [08-cfg-fptr-resolution.md](08-cfg-fptr-resolution.md); backbone seams are governed by [06-backbone-contract.md](06-backbone-contract.md).
+Scope: data model (`SlotKey`, `TargetSet`, `indirectCallResolution` facet v11), library callback models (`LIB`), callback–context binding (`CCB`), and cross-TU `fptrFacts` serialization.
 
 ## 1. Goals and non-goals
 
@@ -18,26 +18,23 @@ Scope: how the cast-history analyzer finds function-pointer targets and moves da
 ```mermaid
 flowchart LR
   subgraph C1["C1: per-TU AST analysis (cast-history-tool)"]
-    PRE["NEW L1 pre-pass<br/>collect fptr storage facts<br/>(globals, arrays, record slots,<br/>returns, out-params, address-taken)"]
-    TRAV["AST traversal<br/>(existing) + L0 fptr state<br/>+ NEW switch join / loop widening"]
-    RES["NEW unified resolver<br/>resolveIndirectCallee()<br/>L0 → refine → L1 → param → LIB → L2"]
+    CFG["S1: FptrCFGSolver pre-pass<br/>CFG worklist + L1 slot facts<br/>(globals, arrays, records, returns)"]
+    TRAV["AST traversal<br/>(backbone unchanged)<br/>S6 lookups → CFG table / AST L0 fallback"]
     XFER["existing transfer engine<br/>param/return/pointer-use<br/>composition per target"]
-    PRE --> TRAV --> RES --> XFER
+    CFG --> TRAV --> XFER
   end
-  SUM["*.cast-summary.json<br/>+ NEW fptrFacts section"]
-  IDX["build_summary_index.py<br/>+ NEW fptr slot merge & solve"]
-  IMP["import rounds<br/>(--summary-index)<br/>L1 reads use project solution"]
-  REP["paper facts / reports<br/>+ NEW indirectCallResolution facet"]
+  SUM["*.cast-summary.json<br/>+ additive fptrFacts (M8)"]
+  IDX["build_summary_index.py<br/>merge-only fptrFacts (D27)"]
+  IMP["C++ import rounds<br/>(--summary-index)<br/>solve cross-TU slots/summaries"]
+  REP["paper facts v11 / reports<br/>S8: indirectCallResolution facet"]
   SCC["existing SCC solves<br/>same-TU Tarjan + two-phase worklist<br/>cross-TU two-phase sweeps (caps 16)"]
   XFER --> SUM --> IDX --> IMP --> REP
   XFER --> REP
-  RES -- "NEW S9: namedCallEdges for<br/>resolved variable / L1 targets" --> SCC
+  TRAV -- "S9 (M4): namedCallEdges for<br/>resolved variable / L1 targets" --> SCC
   SCC --> XFER
 ```
 
-*Round 4:* intra-procedural fptr flow is now a **CFG solver** run as a TU pre-pass ([08](08-cfg-fptr-resolution.md)); it replaces the "switch join / loop widening" box and the L1 pre-pass below. *Round 3:* the SCC/fixpoint stage already exists and is reused unchanged; the extension only feeds it edges. See [07-existing-engine.md](07-existing-engine.md) for what the engine does today (no CFG; if/else-only merge; two Tarjans; capped two-phase fixpoints).
-
-The analyzer already has most of the transfer machinery. This includes C3c multi-target import with selection guards (`functionPointerSelectionGuardForTarget`, `CastHistoryVisitor.h:14828`), field-fptr calls (C5*), and same-TU replay (C6d5/C6e1). **The extension adds what is missing in front of it: target discovery.** It also adds a small number of new flow relations.
+The analyzer already has most of the transfer machinery (C3c multi-target import with selection guards, field-fptr calls C5*, same-TU replay C6d5/C6e1). **The extension adds target discovery in front of it** via the `FptrCFGSolver` TU pre-pass ([08-cfg-fptr-resolution.md](08-cfg-fptr-resolution.md)) plus a small number of new flow relations (CCB, LIB, return-alias continuation).
 
 ## 3. Data model
 
@@ -63,18 +60,11 @@ A **slot key** names a storage location that can hold an fptr, independent of th
 
 ### 3.2 Target sets
 
-```text
-TargetSet  := ⊥                       -- no information yet
-            | { TargetRef, ... }      -- may-set, |set| ≤ K (default 16, D11)
-            | ⊤(reason)               -- unbounded: escaped slot, dlsym, cap exceeded
-TargetRef  := { function lookup key, qualifiedName, signatureKey, isStatic,
-                layer ∈ {L0,L1,L2,LIB}, selectionGuard?, provenance }
-           |  Param($k)               -- symbolic, specialized at call sites
-```
+See [08-cfg-fptr-resolution.md §3.1](08-cfg-fptr-resolution.md#31-lattice) for the full D31 CFG lattice (`⊥`, `FunctionDecl`, `Param($k)`, `Ret(callsite)`, `Slot(key)`, `undef`, `null`, `⊤(reason)`). Key invariants:
 
-- `join` is set union (guards are or-ed per target). Joining with `⊤` gives `⊤`.
-- A **null** source (`0`, `NULL`) contributes no target. It only sets `mayBeNull` (F02).
-- A slot becomes `⊤(escaped)` when its address escapes to code that is not analyzed. Examples are `&g_handler` passed to an external function, or a `memcpy` into the slot from an unknown source.
+- Target sets are deterministically ordered by `(qualifiedName, file, line, column)` (**D21**), capped by `--fptr-cfg-max-targets` (default **64**).
+- `undef` and `null` are guarded UB paths (never targets, never the join identity `⊥`, never diluted into `⊤`).
+- A slot becomes `⊤(escaped)` when its address escapes to code that is not analyzed (e.g., `&g_handler` passed to an external function or file-scope `&g` initializer).
 
 ## 4. Resolution at an indirect call site
 
@@ -102,28 +92,39 @@ flowchart TD
 
 Superseded. The D8 guard policy is replaced by **dispatch correlation (D30)**; see [08 §6](08-cfg-fptr-resolution.md#6-what-a-target-set-means-for-cast-history-dispatch-correlation-d30).
 
-### 4.2 Resolution facet
+### 4.2 Resolution facet (schema v11)
 
-Every subject in paper facts and reports gains:
+Every subject in paper facts (`schemas/cast-paper-facts.schema.json`, `schemaVersion: 11`) carries `indirectCallResolution`:
 
 ```json
 "indirectCallResolution": {
   "state": "none | exact | parametric | set | external-modeled | signature | external-unknown | unresolved",
   "layer": "L0 | L1 | L2 | LIB | -",
   "signatureMismatch": false,
+  "ubKind": "none | param-type-incompatible | signature-incompatible",
+  "dispatchCorrelation": "none | single-view | object-correlated | unrelated",
+  "fixpoint": "quiescent | capped",
+  "indirectCallUndef": "none | may | must",
+  "indirectCallUndefKind": "none | undef | null | null,undef",
   "sites": [
-    {"callee": "table[op & 1]", "slot": "global:table[*]", "state": "set", "layer": "L1",
-     "targets": ["use_int", "use_int_neg"], "guarded": false,
+    {"callee": "table[op & 1]", "state": "set", "layer": "L1",
+     "targets": ["use_int", "use_int_neg"],
+     "targetGuards": [{"name": "use_int", "guarded": true, "guards": ["(op == 0)"]}],
+     "guarded": true,
      "indirectHistoryComposition": "full", "parametricClosure": null,
-     "signatureMismatch": false, "span": {"file": "...", "line": 23, "column": 10}}
+     "signatureMismatch": false, "ubKind": "none",
+     "dispatchCorrelation": "unrelated",
+     "undefMode": "none", "undefKind": "none",
+     "span": {"file": "...", "line": 23, "column": 10}}
   ]
 }
 ```
 
 - `none`: the subject never reaches an indirect call.
-- Subject-level `state` is the *weakest* site state, using this order (D12 as amended by the owner): `unresolved < external-unknown < signature < external-modeled < set < parametric = exact`. On a tie, `parametric` is reported. A `parametric` site also carries `parametricClosure: closed | open` (open = some call site of the formal is unresolved or unseen). `layer` is the highest layer that was needed. The fixture marker form is `resolution=<state>@<layer>`.
-- `indirectHistoryComposition` (`full | partial | none`) reports whether the targets' summaries were actually transferred. `callbackMediation=Resolved*` can be set even when nothing was composed (F07, F13, F20, F24, F27, F28), so the facet records the truth separately, and the validator warns on `Resolved*` together with `none` (D12).
-- The 7 categories are **not changed** (D1). Aggregators can cross-tabulate `primaryCategory × indirectCallResolution.state`. For example, *OpaqueTransportOrViewOnly ∧ unresolved* means "opaque only because the callee is invisible", while *OpaqueTransportOrViewOnly ∧ exact* means "really opaque".
+- Subject-level `state` is the *weakest* site state, using this order (**D12**): `unresolved < external-unknown < signature < external-modeled < set < parametric = exact`. On a tie, `parametric` is reported. A `parametric` site carries `parametricClosure: closed | open` (`closed` when every caller in scope passes a resolvable function; M1–M7 TU-wide, M8 project-wide). `layer` is the highest layer needed. Fixture marker form: `resolution=<state>@<layer>`.
+- `indirectHistoryComposition` (`full | partial | none`) reports whether targets' summaries were actually transferred; `validate_paper_facts.py` warns on `callbackMediation=Resolved*` paired with `none`.
+- `targetGuards` carries deterministic per-target guard metadata (`D32`); `ubKind` is signature-only (`D29`); `indirectCallUndef` / `indirectCallUndefKind` report `undef`/`null` call paths (`D31`).
+- The 7 primary categories are **not changed** (**D1**); all four `scripts/aggregate_*.py` consumers accept schema v10/v11.
 
 ## 5. Data flow of pointers through indirect calls
 
@@ -203,36 +204,22 @@ New compact-summary section (`cast-history-tu-link-summary`, additive):
 }
 ```
 
-- **Index solve.** Union slots across TUs by key, then iterate to a fixpoint `slot ⊇ param:f.$k` for every call `f(actual)` whose actual resolves. The call edges are already in the index as `SummaryDependencyEdge`s. Complexity is O(edges × K).
+- **Index merge + C++ solve (`D27`, Proposed).** `build_summary_index.py` merges `fptrFacts` by key only (no Python solver). The C++ import rounds load imported `fptrFacts` and solve `slot ⊇ param:f.$k` and return/out-param summaries with the existing caps and termination reporting.
 - **Statics (X04).** Targets carry the TU-qualified lookup key that the index already uses for static functions (see `p04_static_same_name`).
-- **Rounds (corrected in round 3).** `SUMMARY_IMPORT_ROUNDS` defaults to **1** in `run_all_multitu_projects.sh`; the fptr checker runs with 2. Slot facts depend only on C1 summaries, so one round resolves direct cases; forwarding chains need more rounds or a solve. `build_summary_index.py` runs **no** solver today (it only builds SCC metadata), so the "index solve" above would be its first. **D22** decides between that and solving slots in C++ during import rounds, next to the existing cross-TU two-phase solve.
+- **Rounds.** `SUMMARY_IMPORT_ROUNDS` defaults to **1** in `run_all_multitu_projects.sh` (insufficient for forwarding chains); the fptr checker uses 2, and `run_scc_param_fixpoint.py` gains an fptr summary fingerprint in M8.
 
 ## 9. Soundness, precision, cost
 
 | Concern | Handling |
 |---|---|
-| Strong update deletes reachable targets (F09, F10, F35) | switch join, loop pre-scan, and L1 instead of initializer for globals |
+| Strong update deletes reachable targets (F09, F10, F35, F36, F50, F51) | CFG worklist solver + back-edge guard reset + L1 slots for globals |
 | Escaped slots | `⊤(escaped)` → `unresolved` with a reason; never a silent shrink |
-| Object-insensitive record slots over-merge | the layer tag shows it; K cap; L0 per-object overlay where available |
+| Object-insensitive record slots over-merge | the layer tag shows it; target cap; L0 per-object overlay where available |
 | L2 signature noise | off by default, capped at 8, always tagged `L2`, reported separately in aggregates |
 | Pair crossing (F19) | CCB composes per registration site; weak bindings are reported |
-| Order dependence (F34) | the L1 pre-pass runs before any function traversal |
-| Cost | pre-pass is O(AST); sets ≤ K; index solve O(E·K); no body re-traversal |
+| Order dependence (F34) | `FptrCFGSolver::prepareTU` runs before function solving and AST traversal |
+| Cost | CFG pre-pass is O(blocks × cap); sets bounded by `--fptr-cfg-max-targets`; no AST body re-traversal |
 
-## 10. Touch points (for implementers)
+## 10. Seams & code placement
 
-| Area | File / symbol |
-|---|---|
-| L0 state, merge | `CastHistoryVisitor.h` `functionPointerTargets` (`:24088`), `recordFunctionPointerBinding` (`:25334`), `mergeFunctionPointerStates` (`:25352`) |
-| Expression resolver | `resolveFunctionValue` (`:25422`), `resolveFunctionValueSet` (`:25456`), `stripFunctionValueCasts` (`:24980`) |
-| Control flow | `TraverseSwitchStmt` (`:3221`), `TraverseFor/While/DoStmt` (`:3231`–`:3259`), `TraverseConditionalOperator` (`:3261`), per-function save/restore (`:1877`) |
-| Transfer | `recordCrossTUFunctionPointerCallLookup` (`:5553`), `recordCrossTUFunctionPointerTargetSetLookup` (`:5377`), `applyImportedFunctionPointerTargetSummary` (`:5198`), `functionPointerSelectionGuardForTarget` (`:14828`) |
-| Higher-order binding | `resolveHigherOrderBindingForSnapshot` (`:25541`) |
-| Call graph | `SummaryDependencyKind` (`AnalysisState.h:298`), `recordKnownFunctionPointerTargetSummaryDependency` (`:1700`) |
-| Reporting | `paperSubjectJson` (`:21276`), `paperPrimaryCategory` (`:21200`), `computeCallbackMediationState` (`HistoryMetrics.h:2814`), `schemas/cast-paper-facts.schema.json`, `schemas/cast-summary.schema.json` |
-| Index | `scripts/build_summary_index.py` (new fptr slot merge/solve), `scripts/validate_*` |
-| New | `include/CastHistory/FptrResolution.h` (slot keys, TargetSet, resolver), `include/CastHistory/LibraryCallbackModels.def` |
-
-Do not grow `CastHistoryVisitor.h` (already over 32k lines) with the new data model. Put it in `FptrResolution.h` and call it from the visitor.
-
-**Round 2:** these touch points are narrowed to the seams S1–S8 in [06-backbone-contract.md](06-backbone-contract.md) (D17). That contract wins where the two disagree. It adds one item missing here: `TraverseIfStmt` must snapshot and merge `functionPointerTargetSets` (F36, seam S5).
+All new fptr solver/facet code lives in `include/CastHistory/FptrResolution.h` (and `LibraryCallbackModels.def` in M7). Edits to `CastHistoryVisitor.h` and `src/main.cpp` are strictly confined to the four active seams (**S1**, **S6**, **S8**, **S9**) defined in [06-backbone-contract.md](06-backbone-contract.md) (**D17**).

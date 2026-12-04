@@ -330,6 +330,34 @@ No `@expected` line, F14 baseline or fixture pin was changed.
 
 **Verification.** `ninja -C build` green; `ctest --test-dir build -L "smoke|contracts" -LE known-failing` 25/25 passed; `check_fptr_evidence.py --check baseline` reports **82 fixtures, 92 subjects, drift=1 (X11 only), expected unmet=45, errors=0**; all four aggregators pass `--strict` on v11 sidecars (including all 215 `test-output/multitu` sidecars).
 
+## 6k. M2c landed (`goto`, `&&`/`||`, combined control flow) + doc/ADR/agent-instruction sync (2026-12-03)
+
+**What changed.**
+- **M2c (`FptrResolution.h`, 0 visitor/main diff):**
+  - Lifted `hasUnsupportedControlFlow` rejections for `goto` (including `IndirectGotoStmt`), short-circuit `&&`/`||`, and combined loop/switch/ternary control flow.
+  - Added `shortCircuitLeafCondition` in `edgeEvidence` for `BO_LAnd`/`BO_LOr` and `IfStmt` terminators so short-circuit chains emit exact leaf-operand partitions (`(a) && (b)` vs `(!(a)) || ((a) && (!(b)))`), plus recursive `collectActiveBooleanAtoms` in `applyEdge` for null/equality refinement across guaranteed conjuncts (`if (cb && flag)`, `if (!cb || cb(x))`, `if (cb == f && flag)`).
+  - Reset `next.pathGuards` and carried-over `target.guardAlternatives` to labelable `{[]}` on CFG back edges and treated `viaBackEdge` targets as unguarded in `fptrCFGSelectionGuardForTarget` and non-object-correlated in `annotateDispatchCorrelation` (**D32**), preventing stale cross-iteration guards (`[r-- > 0]` in `F50`, `[s == 0 && s == 1]` in `F51`) while preserving same-iteration loop-body guards (`d6`).
+- **Claims met and re-pinned:** `F50` (`run::x`), `F51` (`run::x`) — both flip from unsound monomorphic baselines to `UnguardedMultiTargetActiveReinterpretation`, `double*,int*`, `set@L0`, `dispatch=unrelated`.
+- **`F48`/`F49` analysis (held for owner review — baselines NOT modified):**
+  - `F48` (`if (a && b) cb = use_dbl; return cb(x);`): shifted `UnguardedMultiTargetActiveReinterpretation` → `GuardedActiveReinterpretation` with exact disjoint partition `use_dbl: [(a) && (b)]` and `use_int: [((!(a))) || ((a) && (!(b)))]` (matching `F48`'s header spec verbatim).
+  - `F49` (`if (err) { cb = use_dbl; goto out; } err = 1; out: return cb(x);`): shifted `UnguardedMultiTargetActiveReinterpretation` → `GuardedActiveReinterpretation` with `use_dbl: [(err)]` and `use_int: [(!(err))]`. Note: `err = 1;` mutates `err` on the false branch after the branch decision; branch-time path guards accurately separate the two mutually exclusive paths, matching CastHistory's existing branch-time guard convention.
+  - Both remain un-pinned and unclaimed pending owner review.
+- **`X11` status:** Owner confirmed keeping `X11` deferred to `M8a` under strict seams.
+- **Docs, ADRs, agent instructions, and roadmap:**
+  - Trimmed superseded pre-CFG prose and synchronized `design/fptr-extension/` (`README`, `00`–`08`, `REVIEWING`, `REVIEW`, `evidence/evidence-table.md`), added `D31` to the ADR summary table, reconciled `D16`–`D21`, and recorded `D32`.
+  - Moved the remaining milestones plan to `design/next/fptr_remaining_milestones_plan.md` (10 remaining milestones `M3b`–`M9`, 43 unmet subjects).
+  - Updated `CLAUDE.md` and `.opencode/skills/plan-build-review/SKILL.md` with the verified LLVM 23 build recipe, real `ctest`/smoke/contract gates, backbone seam rules, and soundness-preserving review guardrails.
+
+**Open owner gates before next milestones (see `design/next/fptr_remaining_milestones_plan.md`):**
+- `F48`/`F49`: approve re-pinning and folding into M2c claims?
+- `M3b`: ready (`D30 ✅`).
+- `D7′` & `F42` expectation (`set@L1` vs `unresolved`) → gates `M3c`, `M8b`.
+- `D26` (TU summaries + on-the-fly call graph + Seam `S9`) → gates `M4`.
+- `D9` (same-instance CCB reduction to `$k.$i`) → gates `M6`, `M8d`.
+- `D6 hint` (`dlsym` `nameHint` vs suppress) → gates `M7` detail.
+- `D27` (merge-only index + C++ import-round solving) → gates `M8a`–`M8d`.
+- `D11` (L2 signature fallback off-by-default, cap `8`; keep CFG target cap `64`) → gates `M9`.
+
 ## 7. Change log
 
 | Date | Change |
@@ -348,3 +376,4 @@ No `@expected` line, F14 baseline or fixture pin was changed.
 | 2026-11-27 | M2 review r2 (`m2.review/review-r2.notes.md`): 9 findings. D31 (direction accepted by the owner) separates `undef`/`null` from `⊤(reason)` and seeds `Param`/`Slot` at entry. F57 to F66 were added and pinned. F57, F58, F61, F62 (unsound exact), F64 (fallback), F65 and F66 (ubKind) reproduce findings; F59 and F60 are controls. Gate: 80 fixtures, 90 subjects, drift 1 (X11, pre-existing). |
 | 2026-11-27 | D31 accepted (owner): (a) `if (cb)` refines `null` only; (b) joins simplify and use the control-dependence relevance rule plus case-set guards; (c) the cap is configurable with a bench-measured default, and widens to `[*]` / `⊤(overflow)`. Facet `indirectCallUndef ∈ {none, may, must}` plus `indirectCallUndefKind`; checker keys `undeffptrcall` / `undeffptrkind`. F67 and F68 added; F58, F59 and F60 expectations extended. |
 | 2026-12-02 | Stages 1–4 remediation (§6j): restored M1 field/union controls (`F25`, `F40`, `F41`) and `(*cb)(x)` key normalization; fixed guard algebra (`D1`/`D4`/`C14`), structural ternary/copy composition (`C1`/`D2`/`D3`/`D5`/`D7`), null/equality refinement (`C2`/`C13`/`B6`), macro call spans (`C15`), per-target `targetGuards` (`D8`), and `F65`/`F66` `ubKind`; aligned schema v11 + all 4 aggregators (`B3`/`C3`); trimmed `CastHistoryVisitor.h` diff to 58 insertions; re-pinned 23 claimed fixtures (`drift=1`, `X11` only, `expected unmet=45`) and expanded smoke/oracle tests and docs. |
+| 2026-12-03 | M2c landed (§6k): enabled CFG solving for `goto`, `IndirectGotoStmt`, `&&`/`||` (`shortCircuitLeafCondition` + compound boolean refinement), and combined loop/switch/ternary CF; added back-edge guard reset (**D32**); re-pinned `F50`/`F51` (**49/92** met, 43 unmet, 0 visitor diff); analyzed `F48`/`F49` (held for owner review); kept `X11` deferred to `M8a`; trimmed/synced `design/fptr-extension/` docs & ADRs (`D16`–`D21`, `D31`, `D32`), updated `CLAUDE.md` & `SKILL.md`, and moved remaining plan to `design/next/fptr_remaining_milestones_plan.md`. |
