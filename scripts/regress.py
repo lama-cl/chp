@@ -113,6 +113,14 @@ def die(msg: str) -> None:
     sys.exit(2)
 
 
+RESOURCE_DIR_RE = re.compile(r"(-resource-dir=)\S+")
+
+
+def normalize_resource_dir(text: str) -> str:
+    """Replace toolchain-specific clang resource-dir paths in Command: lines."""
+    return RESOURCE_DIR_RE.sub(r"\1<clang-resource-dir>", text)
+
+
 def replace_paths(text: str, roots: list[tuple[Path, str]]) -> str:
     # Longest path first so nested roots (output dir inside the repo) win.
     for path, token in sorted(roots, key=lambda r: -len(str(r[0]))):
@@ -132,6 +140,7 @@ def drop_field(obj: object, keys: tuple[str, ...]) -> None:
 def normalize(path: Path, roots: list[tuple[Path, str]]) -> str:
     text = replace_paths(path.read_text(errors="replace"), roots)
     if path.suffix != ".json":
+        text = normalize_resource_dir(text)
         return text if text.endswith("\n") else text + "\n"
     data = json.loads(text)
     for keys in DROP_JSON_FIELDS.get(path.name, []):
@@ -195,11 +204,12 @@ def clang_major(clang: str) -> int | None:
 
 def find_clang(major: int) -> str:
     """A clang whose builtin headers match the tool's LLVM."""
-    for cand in (f"clang-{major}", f"/usr/lib/llvm-{major}/bin/clang", "clang"):
+    for cand in (f"clang-{major}", f"/opt/llvm-{major}/bin/clang",
+                 f"/usr/lib/llvm-{major}/bin/clang", "clang"):
         if shutil.which(cand) and clang_major(cand) == major:
             return cand
     die(f"error: no clang {major} found (tried clang-{major}, "
-                     f"/usr/lib/llvm-{major}/bin/clang, clang); pass --clang")
+        f"/opt/llvm-{major}/bin/clang, /usr/lib/llvm-{major}/bin/clang, clang); pass --clang")
 
 
 def make_env(args: argparse.Namespace) -> Env:
@@ -392,6 +402,8 @@ def cmd_run(args: argparse.Namespace, env: Env) -> int:
                 problems.append(f"MISSING expected file {rel(exp_path)}")
                 continue
             want = exp_path.read_text(errors="replace")
+            if exp_path.suffix != ".json":
+                want = normalize_resource_dir(want)
             if want != actual:
                 diff = list(difflib.unified_diff(
                     want.splitlines(), actual.splitlines(),
