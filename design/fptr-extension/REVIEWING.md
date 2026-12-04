@@ -12,7 +12,7 @@
 
 ```bash
 ctest --test-dir build -L "smoke|contracts" -LE known-failing --output-on-failure
-python3 scripts/check_fptr_evidence.py --check baseline                # 82 fixtures, 92 subjects (X11 deferred to M8a)
+python3 scripts/check_fptr_evidence.py --check baseline                # 85 fixtures, 95 subjects (X11 deferred to M8a)
 python3 scripts/check_fptr_evidence.py --check expected --only F50 F51 # claimed fixtures meet @expected
 python3 scripts/check_fptr_evidence.py --only F48 --show-observed      # inspect one fixture
 ```
@@ -37,7 +37,7 @@ python3 scripts/check_fptr_evidence.py --only F48 --show-observed      # inspect
 
 ## LLVM version (verified on LLVM 23.1.4)
 
-The fptr baselines are pinned on LLVM 23.1.4 (recorded in `examples/fptr-meta.info`; currently 82 fixtures, 92 subjects, 49/92 met; `X11` deferred to `M8a`). To build on LLVM 23:
+The fptr baselines are pinned on LLVM 23.1.4 (recorded in `examples/fptr-meta.info`; currently 85 fixtures, 95 subjects, 52/95 met; `X11` deferred to `M8a`). To build on LLVM 23:
 
 ```bash
 rm -rf build/CMakeCache.txt build/CMakeFiles

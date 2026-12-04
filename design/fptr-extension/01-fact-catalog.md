@@ -153,6 +153,9 @@ These came from the owner's probes (originals kept byte-identical in [`examples/
 | F66 | call through K&R unprototyped `int (*fp)()` with compatible promoted arg (C17 6.5.2.2p6) | `fptr-66-unprototyped-fnptr-call.c` | M2b / D29 | ✅ `sigmismatch=false`, `ubkind=none` |
 | F67 | unrelated 10-arm switch leaves `h` guards unlabelled (control-dependence relevance) | `fptr-67-switch-no-assign-undef-relevance.c` | D31.b | ✅ `exact@L0`, `may/undef`, `quiescent` |
 | F68 | uninitialized automatic local called unconditionally reports `must/undef` | `fptr-68-uninit-call-must.c` | D31 | ✅ `unresolved@-`, `must/undef` |
+| F69 | GNU binary conditional `h ?: use_dbl` with formal callback param keeps `parametric@L0` and refines null | `fptr-69-gnu-binary-conditional-param.c` | M2b / D31 / D32 | ✅ `parametric@L0`, `none` |
+| F70 | guarded ternary `if (g) cb = c ? use_int : use_dbl` on null-initialized local keeps `(g) && (±c)` and `may/null` | `fptr-70-guarded-ternary-null-fallback.c` | M2b / D31 / D32 | ✅ `Guarded`, `set@L0`, `may/null` |
+| F71 | guarded ternary called via ternary null-check `cb ? cb(ctx) : 0` clears `null` while keeping `(g) && (±c) && (cb)` | `fptr-71-guarded-ternary-null-check.c` | M2b / D31 / D32 | ✅ `Guarded`, `set@L0`, `none` |
 
 ## G. Documented, not fixtured (out of scope or no void* impact)
 

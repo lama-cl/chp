@@ -755,10 +755,11 @@ with tempfile.TemporaryDirectory(prefix="fptr-m2-review-") as tmp:
         check(g in text, f"d4-shape: missing guard {g}")
     check_partition("d4-shape", facet(doc.get("subjects", []), "run::ctx")["sites"][0], ("b", "c"))
 
-    # D5: GNU binary conditional `h ?: use_dbl` with formal Param stays parametric.
+    # D5 / F69: GNU binary conditional `h ?: use_dbl` with formal Param stays parametric@L0.
     doc, _ = probe("d5-shape", D5_SHAPE)
     f_d5 = facet(doc.get("subjects", []), "run::ctx")
-    check(f_d5.get("state") == "parametric" and f_d5.get("fixpoint") == "quiescent"
+    check(f_d5.get("state") == "parametric" and f_d5.get("layer") == "L0"
+          and f_d5.get("fixpoint") == "quiescent"
           and f_d5.get("indirectCallUndef") == "none",
           f"d5-shape: unexpected facet {f_d5}")
 

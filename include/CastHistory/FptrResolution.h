@@ -515,6 +515,8 @@ inline IndirectCallResolutionFacet buildIndirectCallResolutionFacet(
       const FptrCallElements &ce = ceIt->second;
       if (ce.hasParam) {
         site.state = IndirectResolutionState::Parametric;
+        if (site.layer == "-")
+          site.layer = "L0";
         site.parametricClosed = enclosingCallbackFormalsClosed.value_or(false);
       }
       if (ce.hasSlot)

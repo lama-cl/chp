@@ -6,10 +6,10 @@ This extends Cast History so that `void*` and other data pointers flowing throug
 
 | Milestone | State |
 |---|---|
-| M0, M0.5: evidence, gate, LLVM 23 | done. 82 fixtures, 92 subjects (F01–F68, X01–X14) |
+| M0, M0.5: evidence, gate, LLVM 23 | done. 85 fixtures, 95 subjects (F01–F71, X01–X14) |
 | M1: resolution facet (paper facts v10, seam S8) | done; all M1 controls (F01, F02, F25, F31, F38–F41, F43:`run_local`, F53) green |
 | M2a/M2b + D31 + M3a global slots ([08](08-cfg-fptr-resolution.md)) | done (schema v11 + all 4 aggregators aligned; `CastHistoryVisitor.h` diff 58 insertions ≤ 120 budget). `X11` deferred to `M8a` under strict seams |
-| M2c: `goto`, `&&`/`\|\|` short-circuit labels, combined control flow | done (`F50`, `F51` pinned and `expected-met`; 0 visitor diff). **49/92** subjects meet `@expected`; `F48`/`F49` improved to `GuardedActiveReinterpretation` and await owner review before re-pinning/claiming |
+| M2c: `goto`, `&&`/`\|\|` short-circuit labels, combined control flow | done (`F50`, `F51` pinned and `expected-met`; `F69`–`F71` promoted from review proofs; 0 visitor diff). **52/95** subjects meet `@expected`; `F48`/`F49` improved to `GuardedActiveReinterpretation` and await owner review before re-pinning/claiming |
 | M3b–M9 (array/record slots, summaries/recursion, bindings, CCB, LIB, cross-TU, L2) | planned ([04](04-implementation-plan.md), [../next/fptr_remaining_milestones_plan.md](../next/fptr_remaining_milestones_plan.md)) |
 
 **Remaining wrong/unmet answers:** All single-TU control-flow wrong answers (`F09`, `F10`, `F35`, `F36`, `F43:run`, `F46:run_while`, `F47`, `F50`, `F51`, `F57–F62`, `F64–F68`) and `X12` are fixed and re-pinned. Only `X11` (cross-TU switch guard masking, deferred to `M8a` under strict seams) remains among the original wrong answers; 43 subjects remain `xfail` for `M3b`–`M8d`.
@@ -33,7 +33,7 @@ This extends Cast History so that `void*` and other data pointers flowing throug
 | [REVIEW.md](REVIEW.md) | owner | discussion log, milestone entries, open gate decisions |
 | [../next/fptr_remaining_milestones_plan.md](../next/fptr_remaining_milestones_plan.md) | everyone | remaining milestones (`M3b`–`M9`), owner-gate matrix, technical scope |
 | [00-challenges.md](00-challenges.md) | everyone | historical baseline problem statement and measured M0–r4 gaps |
-| [01-fact-catalog.md](01-fact-catalog.md) | everyone | 82 facts (F01–F68, X01–X14) plus documented-only N1–N10 |
+| [01-fact-catalog.md](01-fact-catalog.md) | everyone | 85 facts (F01–F71, X01–X14) plus documented-only N1–N10 |
 | [07-existing-engine.md](07-existing-engine.md) | implementers | backbone engine: AST traversal, SCCs, capped fixpoints |
 | [08-cfg-fptr-resolution.md](08-cfg-fptr-resolution.md) | everyone | **the design**: CFG solver, guards, D31, recursion, cross-TU, D29/D30 |
 | [02-design.md](02-design.md) | implementers | data model, slots, facet v11, LIB, cross-TU `fptrFacts` |

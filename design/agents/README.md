@@ -26,7 +26,7 @@
 ## 2. Current Branch State (2026-12-03)
 
 - **Completed milestones:** `M0`, `M0.5`, `M1`, `M2a`, `M2b` (`X11` deferred), `M2c` (`F50`, `F51`), `D31`, `M3a` (`F03`, `F04`, `F32`, `F34`, `F35`, `F43`).
-- **Evidence gate (`82` fixtures, `92` subjects):** **49 / 92** meet `@expected`; **43 / 92** remain `xfail` across `M3b`–`M8d`.
+- **Evidence gate (`85` fixtures, `95` subjects):** **52 / 95** meet `@expected`; **43 / 95** remain `xfail` across `M3b`–`M8d`.
 - **Known un-pinned / deferred subjects:**
   - `X11` (`p142_fptr_xtu_switch_select_unsound`): **deferred to `M8a`** under the strict-seam ruling (`D32`).
   - `F48`, `F49`: improved under M2c to `GuardedActiveReinterpretation` (`expected-met`), held un-pinned awaiting owner review.
@@ -114,7 +114,7 @@ git diff --stat main -- include/CastHistory/CastHistoryVisitor.h src/main.cpp
 | `SlotKey`, facet v11 JSON schema, LIB X-macro table, cross-TU `fptrFacts` | [../fptr-extension/02-design.md](../fptr-extension/02-design.md) |
 | Full ADR log (`D1`–`D32`) | [../fptr-extension/03-decisions.md](../fptr-extension/03-decisions.md) |
 | Milestone claims table & DoD checklist | [../fptr-extension/04-implementation-plan.md](../fptr-extension/04-implementation-plan.md) |
-| Fixture catalog (`F01`–`F68`, `X01`–`X14`, `N1`–`N10`) & generated matrix | [../fptr-extension/01-fact-catalog.md](../fptr-extension/01-fact-catalog.md), [../fptr-extension/evidence/evidence-table.md](../fptr-extension/evidence/evidence-table.md) |
+| Fixture catalog (`F01`–`F71`, `X01`–`X14`, `N1`–`N10`) & generated matrix | [../fptr-extension/01-fact-catalog.md](../fptr-extension/01-fact-catalog.md), [../fptr-extension/evidence/evidence-table.md](../fptr-extension/evidence/evidence-table.md) |
 | Chronological review log & open questions | [../fptr-extension/REVIEW.md](../fptr-extension/REVIEW.md) |
 | Regression harness (`regress.py`, `ctest`) design | [../regression-testing.md](../regression-testing.md) |
 

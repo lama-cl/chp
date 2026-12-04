@@ -6,9 +6,9 @@ Complete execution roadmap for the Cast History `fptr` extension on `claude/fptr
 
 ### Current Baseline Snapshot (Post-M2c)
 - **Completed milestones:** `M0`, `M0.5`, `M1`, `M2a`, `M2b` (`X11` deferred to `M8a`), `D31`, `M3a`, and **`M2c`** (`F50`, `F51` pinned and `expected-met`).
-- **Evidence status:** **82 fixtures, 92 subjects** total:
-  - **49 / 92** subjects meet `@expected`.
-  - **43 / 92** subjects remain `xfail` (accounted for exhaustively below).
+- **Evidence status:** **85 fixtures, 95 subjects** total:
+  - **52 / 95** subjects meet `@expected`.
+  - **43 / 95** subjects remain `xfail` (accounted for exhaustively below).
   - **Pending review (un-pinned controls):** `F48` and `F49` improved under M2c from `UnguardedMultiTargetActiveReinterpretation` to `GuardedActiveReinterpretation` (still `expected-met`), awaiting owner review before re-pinning/claiming.
   - **Deferred carry-over:** `X11` (`p142_fptr_xtu_switch_select_unsound`) remains intentionally deferred to `M8a` under the 2026-11-26 strict-seam decision.
   - `CastHistoryVisitor.h` branch diff stays at **58 insertions** (within the 120-line budget); paper-facts schema is **v11** with all 4 aggregators aligned.
@@ -17,7 +17,7 @@ Complete execution roadmap for the Cast History `fptr` extension on `claude/fptr
 
 ```mermaid
 flowchart LR
-  DONE["Done: M0, M0.5, M1,<br/>M2a, M2b*, M2c, D31, M3a<br/>(49/92 met)"] --> M3b["M3b: array/table slots,<br/>memcpy, D30 table<br/>(F05-07, F26, F33, F54-55)<br/>[Gate: D30 ✅]"]
+  DONE["Done: M0, M0.5, M1,<br/>M2a, M2b*, M2c, D31, M3a<br/>(52/95 met)"] --> M3b["M3b: array/table slots,<br/>memcpy, D30 table<br/>(F05-07, F26, F33, F54-55)<br/>[Gate: D30 ✅]"]
   DONE --> M3c["M3c: record slots D7',<br/>unions, casts, F63<br/>(F15-16, F30, F37x2, F42, F63)<br/>[Gate: D7' Proposed]"]
   M3b --> M4["M4: TU fptr summaries,<br/>SCC fixpoint, Seam S9<br/>(F11-12, F17, F27, F52)<br/>[Gate: D26 Proposed]"]
   M3c --> M4
